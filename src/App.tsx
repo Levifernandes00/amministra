@@ -1,0 +1,1570 @@
+import { ChangeEvent, DragEvent, Fragment, ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { HistoryEntry } from './merge'
+import { DriveStatus, useDriveSync } from './useDriveSync'
+import * as XLSX from 'xlsx'
+import {
+  PosAdjustment, PosTransaction, addDays, bankDateISO, formatISO, isPosMovement, isSplit, matchPosMovements,
+  mergePosTransactions, payoutDate, posSplit, repairPosLinks, round2,
+} from './pos'
+import { UNASSIGNED, monthRange, sectorBalances } from './balances'
+import { Supplier, applySupplierRules, isFeeRow, matchSupplier, normalizeWords, presetRentSuppliers, rentKeywords } from './suppliers'
+
+type Entity = { id: string; name: string; sectorId?: string; groupId?: string; cards?: string[]; openingBalance?: number }
+type GroupKind = 'in' | 'out' | 'both'
+type Group = { id: string; name: string; kind: GroupKind }
+type Movement = {
+  id: string
+  date: string
+  valueDate: string
+  amount: number
+  direction: 'in' | 'out'
+  description: string
+  detail: string
+  churchId: string
+  categoryId: string
+  importId: string
+  // POS split (bank fields above are never changed): matched POS transactions, manual adjustments,
+  // church chosen for a POS "COMUNE" not found by name, and whether the match was set by hand.
+  posTxIds?: string[]
+  posAdjustments?: PosAdjustment[]
+  posChurchOverrides?: Record<string, string>
+  posManual?: boolean
+}
+type ImportRecord = { id: string; name: string; month: string; count: number; createdAt: string }
+type DataState = {
+  churches: Entity[]
+  sectors: Entity[]
+  categories: Entity[]
+  groups: Group[]
+  movements: Movement[]
+  imports: ImportRecord[]
+  posTransactions: PosTransaction[]
+  suppliers: Supplier[]
+  supplierFeeCategoryId: string // voce for every "Commissioni" row
+  commissionsAllRows?: boolean // migration done: fee voce applies to all commissions (default IMPOSTE E TASSE)
+  feeChurchId: string // church for every "Commissioni" row (default ADM)
+  commissionsAdm?: boolean // migration done: commissions moved to the fee church
+  openingDate: string // YYYY-MM-DD: sector opening balances (Entity.openingBalance) are at this date
+}
+const defaultOpeningDate = '2026-01-01'
+/** What completeness and splits need to look up. */
+type Lookup = Pick<DataState, 'categories' | 'groups' | 'churches'> & { txById: Map<string, PosTransaction> }
+
+const churchNames = [
+  'ADM', '01-0002 - BELVEDERE MARITTIMO', '01-0003 - BELVEDERE MARITTIMO - MALAFARINA',
+  '01-0007 - CHORIO', '01-0009 - LIONI', '01-0010 - TRENTOLA DUCENTA (AVERSA)',
+  '01-0011 - BARONISSI (SALERNO)', '01-0041 - STATTE (TARANTO)', '01-0055 - CERENZIA',
+  '01-0062 - GUARDIA PIEMONTESE', '01-0012 - ALTEDO (BOLOGNA)', '01-0013 - COLLECCHIO (PARMA)',
+  '01-0014 - CODOGNO', '01-0017 - GENOVA', '01-0019 - SESTO SAN GIOVANNI (MILANO)',
+  '01-0030 - FIRENZE', '01-0042 - BUSTO ARSIZIO', '01-0045 - PIACENZA',
+  '01-0048 - TORRE BOLDONE (BERGAMO)', "01-0050 - PORTOFERRAIO (ISOLA D'ELBA)",
+  "01-0060 - INVERIGO", "01-0063 - BARBERINO VAL D'ELSA (SIENA)", '01-0064 - BIANZONE (SONDRIO)',
+  '01-0052 - LODI', '01-0018 - SAN GIORGIO BIGARELLO (MANTOVA)', '01-0035 - DUEVILLE',
+  '01-0036 - OPPEANO (VERONA)', '01-0065 - TRIESTE', '01-0059 - RONCADE', '01-0066 - FERRARA',
+  '01-0068 - TRENTO', '01-0021 - SPINETTA MARENGO (ALESSANDRIA)', '01-0022 - BEINETTE (MONDOVI)',
+  '01-0023 - PIANEZZA (TORINO)', '01-0031 - AOSTA', '01-0058 - BIELLA', '01-0000 - PIA_new 01',
+  '01-0000 - PIA_new 02', '01-0025 - MESSINA', '01-0038 - RAGUSA', '01-0061 - PALERMO',
+  '01-0001 - SPOLTORE (PESCARA)', '01-0015 - ROMA', '01-0020 - CAMPOBASSO - PETRELLA TIFERNINA',
+  '01-0049 - ROSETO DEGLI ABRUZZI', '01-0051 - TERAMO', '01-0067 - FROSINONE',
+]
+
+const categoryNames = [
+  'ENTRATE · DEPOSITI', 'ENTRATE · POS', 'ENTRATE · BONIFICI', 'ENTRATE · COSTRUZIONE',
+  'ENTRATE · FONDO BIBLICO', 'GIROCONTI · COSTRUZIONE', 'GIROCONTI · PIETÀ',
+  'GIROCONTI · FONDO BIBLICO', 'SPESE · AFFITTO', 'SPESE · SICUREZZA',
+  'SPESE · ENERGIA, GAS E ACQUA', 'SPESE · SPESE VARIE', 'SPESE · IMPOSTE E TASSE',
+  'SPESE · RISTRUTTURAZIONI', 'ACQUISTI · RAGUSA', 'ACQUISTI · PALERMO',
+]
+
+const sectors: Entity[] = ['Nord', 'Centro', 'Sud', 'Isole'].map((name, i) => ({ id: `s${i + 1}`, name }))
+const churches: Entity[] = churchNames.map((name, i) => ({
+  id: `c${i + 1}`, name,
+  sectorId: i === 0 ? '' : i < 36 ? (i < 15 ? 's3' : i < 31 ? 's1' : 's1') : i < 40 ? 's4' : i < 47 ? 's2' : 's3',
+}))
+// Churches added later; the startup migration adds them to saved data too.
+const extraChurches: Entity[] = [{ id: 'c-malta', name: 'MALTA', sectorId: '' }]
+churches.push(...extraChurches)
+const defaultGroupKind = (name: string): GroupKind => {
+  const n = name.trim().toUpperCase()
+  return n.startsWith('ENTRATE') ? 'in' : n.startsWith('GIROCONTI') ? 'both' : 'out'
+}
+const groupKinds: GroupKind[] = ['in', 'out', 'both']
+const groupKindLabel: Record<GroupKind, string> = { in: 'Entrate', out: 'Uscite', both: 'Entrambi' }
+
+/** Splits "GRUPPO · voce" names into explicit groups. Categories without the separator stay ungrouped. */
+function splitCategoryGroups(list: Entity[]) {
+  const groups: Group[] = []
+  const categories = list.map(c => {
+    const at = c.name.indexOf(' · ')
+    if (at < 0) return c
+    const groupName = c.name.slice(0, at).trim()
+    let group = groups.find(g => g.name.toUpperCase() === groupName.toUpperCase())
+    if (!group) {
+      group = { id: `g${groups.length + 1}`, name: groupName, kind: defaultGroupKind(groupName) }
+      groups.push(group)
+    }
+    return { ...c, name: c.name.slice(at + 3).trim(), groupId: group.id }
+  })
+  return { groups, categories }
+}
+
+const { groups, categories } = splitCategoryGroups(categoryNames.map((name, i) => ({ id: `v${i + 1}`, name })))
+
+/** Voce by its short name (e.g. "AFFITTO"), preferring the one in the given group. */
+function findCategory(list: Entity[], groupsList: Group[], name: string, groupName?: string) {
+  const matches = list.filter(c => normalizeWords(c.name) === normalizeWords(name))
+  const group = groupName && groupsList.find(g => normalizeWords(g.name) === normalizeWords(groupName))
+  return (group && matches.find(c => c.groupId === group.id)) || matches[0]
+}
+
+/** The rent table as supplier rules, linked to churches by name and to the voce SPESE · AFFITTO. */
+function presetSuppliers(churchList: Entity[], categoryList: Entity[], groupsList: Group[]): Supplier[] {
+  const rent = findCategory(categoryList, groupsList, 'AFFITTO', 'SPESE')
+  return presetRentSuppliers.map(([church, name], i) => ({
+    id: `sup-${i + 1}`, name,
+    churchId: churchList.find(c => normalizeWords(c.name) === normalizeWords(church))?.id || '',
+    categoryId: rent?.id || '', keywords: rentKeywords,
+  }))
+}
+
+const defaultFeeCategoryId = (categoryList: Entity[], groupsList: Group[]) =>
+  findCategory(categoryList, groupsList, 'IMPOSTE E TASSE', 'SPESE')?.id || ''
+
+const sampleDescriptions = [
+  ['01.10.2026', 500, 'in', 'Versamento contanti su sportello automatico', 'Effettuato presso ATM 4192 · Mantova'],
+  ['01.10.2026', 415, 'in', 'Versamento contanti su sportello automatico', 'Colletta settembre 2026'],
+  ['01.10.2026', 65.61, 'out', 'Pagamento ADUE · Verisure Italy Srl', 'Mandato 071-2931286'],
+  ['01.10.2026', 108.29, 'out', 'Pagamento ADUE · Verisure Italia Srl', 'Mandato 071-2834171'],
+  ['01.10.2026', 0.9, 'out', 'Commissioni e spese ADUE', 'Verisure Italy Srl'],
+  ['01.10.2026', 256.2, 'out', 'Pagamento bolletta CBILL', 'A.S.P. ITIS'],
+  ['01.10.2026', 1.3, 'out', 'Commissione CBILL / PagoPA', 'A.S.P. ITIS'],
+  ['01.10.2026', 3900, 'out', 'Bonifico istantaneo · ESA S.p.A.', 'Saldo fatture luce'],
+] as const
+
+const initialData: DataState = {
+  churches, sectors, categories, groups,
+  movements: sampleDescriptions.map((m, i) => ({
+    id: `demo-${i}`, date: m[0], valueDate: m[0], amount: m[1], direction: m[2],
+    description: m[3], detail: m[4], churchId: i === 0 ? 'c25' : '', categoryId: i === 0 ? 'v1' : '',
+    importId: 'demo',
+  })),
+  imports: [{ id: 'demo', name: '1016 - 10.26.xlsx', month: 'Ottobre 2026', count: 8, createdAt: 'Oggi, 09:42' }],
+  posTransactions: [],
+  suppliers: presetSuppliers(churches, categories, groups),
+  supplierFeeCategoryId: defaultFeeCategoryId(categories, groups),
+  commissionsAllRows: true,
+  feeChurchId: churches.find(c => c.name === 'ADM')?.id || '',
+  commissionsAdm: true,
+  openingDate: defaultOpeningDate,
+}
+
+const uid = () => `${Date.now()}-${Math.random().toString(36).slice(2)}`
+const euro = new Intl.NumberFormat('it-IT', { style: 'currency', currency: 'EUR' })
+const cn = (...items: Array<string | false | undefined>) => items.filter(Boolean).join(' ')
+
+function Icon({ name, size = 18 }: { name: string; size?: number }) {
+  const paths: Record<string, ReactNode> = {
+    grid: <><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></>,
+    arrows: <><path d="M7 7h11l-3-3"/><path d="m18 7-3 3M17 17H6l3 3"/><path d="m6 17 3-3"/></>,
+    church: <><path d="M3 21h18M5 21V10l7-5 7 5v11M9 21v-6h6v6M12 5V2M10 3h4"/></>,
+    tags: <><path d="M20.6 13.6 11 4H4v7l9.6 9.6a2 2 0 0 0 2.8 0l4.2-4.2a2 2 0 0 0 0-2.8Z"/><circle cx="7.5" cy="7.5" r=".7" fill="currentColor"/></>,
+    layers: <><path d="m12 2 9 5-9 5-9-5 9-5Z"/><path d="m3 12 9 5 9-5M3 17l9 5 9-5"/></>,
+    upload: <><path d="M12 16V4M7 9l5-5 5 5"/><path d="M4 15v5h16v-5"/></>,
+    search: <><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/></>,
+    check: <path d="m5 12 4 4L19 6"/>,
+    close: <><path d="m6 6 12 12M18 6 6 18"/></>,
+    edit: <><path d="m4 20 4.5-1 10-10a2.1 2.1 0 0 0-3-3l-10 10L4 20Z"/><path d="m14 7 3 3"/></>,
+    trash: <><path d="M4 7h16M9 7V4h6v3M7 7l1 14h8l1-14M10 11v6M14 11v6"/></>,
+    plus: <><path d="M12 5v14M5 12h14"/></>,
+    file: <><path d="M6 2h8l4 4v16H6z"/><path d="M14 2v5h5M9 13h6M9 17h6"/></>,
+    chevron: <path d="m9 18 6-6-6-6"/>,
+    wallet: <><path d="M4 7h14a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a1 1 0 0 1-1-1V7Z"/><path d="M4 7l11-3v3M16 13.5h.01"/></>,
+    cloud: <path d="M7 18h10a4 4 0 0 0 .5-7.97A6 6 0 0 0 6 9.5 4.25 4.25 0 0 0 7 18Z"/>,
+    clock: <><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></>,
+    receipt: <><path d="M6 3h12v18l-3-2-3 2-3-2-3 2V3Z"/><path d="M9 8h6M9 12h6M9 16h3"/></>,
+  }
+  return <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden>{paths[name]}</svg>
+}
+
+const normalizeText = (s: string) => String(s || '').trim().replace(/\s+/g, ' ').toLowerCase()
+
+/** Two bank rows are "the same" when all of these fields match. */
+function movementKey(m: Movement) {
+  return [m.date, m.valueDate, Number(m.amount).toFixed(2), m.direction, m.description, m.detail].map(normalizeText).join('|')
+}
+
+/**
+ * Adds only rows not already stored. Identical rows inside the same file are legitimate
+ * (e.g. two equal deposits on one day), so a key is added only beyond the copies already present.
+ */
+function mergeImported(existing: Movement[], incoming: Movement[]) {
+  const stored = new Map<string, number>()
+  for (const m of existing) stored.set(movementKey(m), (stored.get(movementKey(m)) || 0) + 1)
+  const seen = new Map<string, number>()
+  const added: Movement[] = []
+  for (const m of incoming) {
+    const key = movementKey(m)
+    const n = (seen.get(key) || 0) + 1
+    seen.set(key, n)
+    if (n > (stored.get(key) || 0)) added.push(m)
+  }
+  return { added, skipped: incoming.length - added.length }
+}
+
+/**
+ * Removes copies of the same row created by importing overlapping statements.
+ * For each key, keeps as many copies as the largest count within a single import,
+ * preferring the copies that are already categorized. List order is preserved.
+ */
+function dedupeMovements(movements: Movement[]) {
+  const byKey = new Map<string, Movement[]>()
+  for (const m of movements) byKey.set(movementKey(m), [...(byKey.get(movementKey(m)) || []), m])
+  const drop = new Set<string>()
+  const score = (m: Movement) => (m.churchId || isSplit(m) ? 1 : 0) + (m.categoryId ? 1 : 0)
+  for (const copies of byKey.values()) {
+    if (copies.length < 2) continue
+    const perImport = new Map<string, number>()
+    for (const m of copies) perImport.set(m.importId, (perImport.get(m.importId) || 0) + 1)
+    const keep = Math.max(...perImport.values())
+    if (copies.length <= keep) continue
+    const ranked = [...copies].sort((a, b) => score(b) - score(a))
+    for (const m of ranked.slice(keep)) drop.add(m.id)
+  }
+  return drop.size ? movements.filter(m => !drop.has(m.id)) : movements
+}
+
+/** Card numbers are compared without spaces/dashes; masked digits (X) become "*". */
+function normalizeCard(s: string) {
+  const card = s.replace(/[\s-]/g, '').replace(/x/gi, '*')
+  return /^[\d*]{8,}$/.test(card) ? card : ''
+}
+
+/** Reads every "carta n. 1234…" (also "carta n°", "carta nr", "carta:") in a movement's texts. */
+const cardPattern = /carta\s*(?:n(?:r|°|o)?\.?|numero)?\s*[:.]?\s*([\dXx*][\dXx*\s-]{6,}[\dXx*])/gi
+
+function extractCards(m: Movement) {
+  const text = `${m.description} ${m.detail}`
+  return [...text.matchAll(cardPattern)].map(match => normalizeCard(match[1])).filter(Boolean)
+}
+
+/** Wraps every "carta n. …" in the text in a <mark> so it stands out. */
+function highlightCards(text: string): ReactNode {
+  const parts: ReactNode[] = []
+  let last = 0
+  for (const match of text.matchAll(cardPattern)) {
+    const at = match.index ?? 0
+    if (!normalizeCard(match[1])) continue
+    parts.push(text.slice(last, at), <mark key={at}>{match[0]}</mark>)
+    last = at + match[0].length
+  }
+  parts.push(text.slice(last))
+  return parts
+}
+
+/** Gives a church to movements that have none yet, when one of their cards belongs to a church. */
+function applyCardRules(movements: Movement[], churches: Entity[]) {
+  const owner = new Map<string, string>()
+  for (const c of churches) for (const card of c.cards || []) owner.set(card, c.id)
+  let assigned = 0
+  const next = movements.map(m => {
+    if (m.churchId || isSplit(m) || !owner.size) return m
+    const churchId = extractCards(m).map(card => owner.get(card)).find(Boolean)
+    if (!churchId) return m
+    assigned++
+    return { ...m, churchId }
+  })
+  return { movements: assigned ? next : movements, assigned }
+}
+
+const shortCard = (card: string) => `…${card.slice(-4)}`
+
+/**
+ * Brings saved data up to date: explicit groups (older data had them as name prefixes), churches added later,
+ * POS transactions list, no duplicate rows, and POS links consistent on both sides.
+ */
+function migrate(data: DataState): DataState {
+  const withGroups = Array.isArray(data.groups) ? data : { ...data, ...splitCategoryGroups(data.categories || []) }
+  const names = new Set((withGroups.churches || []).map(c => normalizeText(c.name)))
+  const churches = [...(withGroups.churches || []), ...extraChurches.filter(c => !names.has(normalizeText(c.name)))]
+  const deduped = dedupeMovements(withGroups.movements || [])
+  const hasSuppliers = Array.isArray(withGroups.suppliers)
+  const suppliers = hasSuppliers ? withGroups.suppliers : presetSuppliers(churches, withGroups.categories, withGroups.groups)
+  const firstRun = !withGroups.commissionsAllRows
+  const taxes = defaultFeeCategoryId(withGroups.categories, withGroups.groups)
+  // Commissions now default to IMPOSTE E TASSE: the previous automatic default (SPESE VARIE) is switched once.
+  const oldFee = hasSuppliers ? withGroups.supplierFeeCategoryId || '' : ''
+  const supplierFeeCategoryId = firstRun ? taxes || oldFee : withGroups.supplierFeeCategoryId || ''
+  const switched = firstRun && oldFee && taxes && oldFee !== taxes
+    ? deduped.map(m => m.direction === 'out' && isFeeRow(m) && m.categoryId === oldFee ? { ...m, categoryId: taxes } : m)
+    : deduped
+  // Commissions now always go to ADM: once, those without a church or with the church set automatically
+  // from the supplier move to ADM; a different church chosen by hand stays.
+  const firstAdm = !withGroups.commissionsAdm
+  const adm = churches.find(c => normalizeWords(c.name) === 'ADM')?.id || ''
+  const feeChurchId = firstAdm ? adm : withGroups.feeChurchId || ''
+  const toAdm = firstAdm && adm
+    ? switched.map(m => m.direction === 'out' && isFeeRow(m) && (!m.churchId || m.churchId === matchSupplier(m, suppliers)?.churchId)
+      ? { ...m, churchId: adm } : m)
+    : switched
+  // First time the rent table / commission rules are loaded: also fill the movements already saved (empty fields only).
+  const movements = hasSuppliers && !firstRun && !firstAdm ? deduped
+    : applySupplierRules(toAdm, suppliers, supplierFeeCategoryId, feeChurchId).movements
+  return {
+    ...withGroups, churches, movements, suppliers, supplierFeeCategoryId, commissionsAllRows: true,
+    feeChurchId, commissionsAdm: true,
+    openingDate: withGroups.openingDate || defaultOpeningDate,
+    posTransactions: repairPosLinks(movements, withGroups.posTransactions || []),
+  }
+}
+
+/** More than 2 decimals means the amount was misread by an older version (e.g. "1,768.77" read as 1,76877). */
+const looksMisread = (amount: number) => Math.abs(amount * 100 - Math.round(amount * 100)) > 1e-6
+
+const storeLocally = (value: DataState) => {
+  try { localStorage.setItem('amministra-data', JSON.stringify(value)) } catch { /* storage full: data stays in memory and on Drive */ }
+}
+
+/**
+ * App data, kept in this browser. `setData` marks a local change (to be sent to Drive);
+ * `applyRemote` puts in data that came from Drive without marking it as a local change.
+ */
+function useStoredData() {
+  const [data, setDataRaw] = useState<DataState>(() => {
+    try { return migrate(JSON.parse(localStorage.getItem('amministra-data') || '')) } catch { return initialData }
+  })
+  const dirtyRef = useRef(false)
+  const setData = (next: DataState | ((d: DataState) => DataState)) => {
+    setDataRaw(prev => {
+      const value = typeof next === 'function' ? next(prev) : next
+      storeLocally(value)
+      dirtyRef.current = true
+      return value
+    })
+  }
+  const applyRemote = useCallback((value: DataState) => {
+    storeLocally(value)
+    setDataRaw(value)
+  }, [])
+  return [data, setData, applyRemote, dirtyRef] as const
+}
+
+function App() {
+  const [data, setData, applyRemote, dirtyRef] = useStoredData()
+  const [page, setPage] = useState<'movements' | 'balances' | 'churches' | 'categories' | 'suppliers' | 'sectors' | 'history'>('movements')
+  const [openingOpen, setOpeningOpen] = useState(false)
+  const [editingSupplier, setEditingSupplier] = useState<{ supplier?: Supplier } | null>(null)
+  const [search, setSearch] = useState('')
+  const [status, setStatus] = useState('all')
+  const [direction, setDirection] = useState('all')
+  const [restrictCategories, setRestrictCategories] = useState(() => localStorage.getItem('amministra-restrict-categories') !== 'false')
+  const [importOpen, setImportOpen] = useState(false)
+  const [editing, setEditing] = useState<{ type: 'churches' | 'categories' | 'sectors'; entity?: Entity; groupId?: string } | null>(null)
+  const [editingGroup, setEditingGroup] = useState<{ group?: Group } | null>(null)
+  const [toast, setToast] = useState('')
+  const [cardSuggestion, setCardSuggestion] = useState<{ cards: string[]; churchId: string; pending: number } | null>(null)
+  const [declinedCards, setDeclinedCards] = useState<Set<string>>(() => new Set())
+  const [expanded, setExpanded] = useState<Set<string>>(() => new Set())
+  const [adjusting, setAdjusting] = useState<string | null>(null)
+  const lookup = useMemo<Lookup>(() => ({
+    categories: data.categories, groups: data.groups, churches: data.churches,
+    txById: new Map(data.posTransactions.map(tx => [tx.id, tx])),
+  }), [data.categories, data.groups, data.churches, data.posTransactions])
+  const toggleExpanded = (id: string) => setExpanded(prev => {
+    const next = new Set(prev)
+    if (next.has(id)) next.delete(id); else next.add(id)
+    return next
+  })
+
+  const notify = useCallback((message: string) => {
+    setToast(message)
+    window.setTimeout(() => setToast(''), 2600)
+  }, [])
+
+  const drive = useDriveSync({ data, applyRemote, dirtyRef, normalize: migrate, notify })
+  const [driveOpen, setDriveOpen] = useState(false)
+
+  const updateMovement = (id: string, patch: Partial<Movement>) =>
+    setData(d => ({ ...d, movements: d.movements.map(m => m.id === id ? { ...m, ...patch } : m) }))
+
+  /** Manual church choice; if the movement has a card no church knows yet, offer to remember it. */
+  const chooseChurch = (movement: Movement, churchId: string) => {
+    updateMovement(movement.id, { churchId })
+    if (!churchId) return
+    const known = new Set(data.churches.flatMap(c => c.cards || []))
+    const cards = [...new Set(extractCards(movement))]
+      .filter(card => !known.has(card) && !declinedCards.has(`${card}|${churchId}`))
+    if (!cards.length) return
+    const pending = data.movements.filter(m => m.id !== movement.id && !m.churchId
+      && extractCards(m).some(card => cards.includes(card))).length
+    setCardSuggestion({ cards, churchId, pending })
+  }
+
+  const learnCards = () => {
+    if (!cardSuggestion) return
+    const { cards, churchId } = cardSuggestion
+    const churches = data.churches.map(c => c.id === churchId ? { ...c, cards: [...new Set([...(c.cards || []), ...cards])] } : c)
+    // Apply only the cards just learned, so the count reflects this choice.
+    const { movements, assigned } = applyCardRules(data.movements, [{ id: churchId, name: '', cards }])
+    setData(d => ({ ...d, churches, movements }))
+    setCardSuggestion(null)
+    const church = churches.find(c => c.id === churchId)
+    notify(`Carta ${cards.map(shortCard).join(', ')} associata a ${church?.name}${assigned ? ` · ${assigned} movimenti aggiornati` : ''}`)
+  }
+
+  const declineCards = () => {
+    if (!cardSuggestion) return
+    const { cards, churchId } = cardSuggestion
+    setDeclinedCards(prev => new Set([...prev, ...cards.map(card => `${card}|${churchId}`)]))
+    setCardSuggestion(null)
+  }
+
+  const filtered = useMemo(() => data.movements.filter(m => {
+    const text = `${m.description} ${m.detail}`.toLowerCase()
+    const categorized = isMovementComplete(m, lookup, restrictCategories)
+    return text.includes(search.toLowerCase())
+      && (direction === 'all' || m.direction === direction)
+      && (status === 'all' || (status === 'done' ? categorized : !categorized))
+  }), [data.movements, lookup, direction, restrictCategories, search, status])
+
+  const done = data.movements.filter(m => isMovementComplete(m, lookup, restrictCategories)).length
+
+  const importPos = (incoming: PosTransaction[]) => {
+    const merged = mergePosTransactions(data.posTransactions, incoming)
+    const result = matchPosMovements(data.movements, merged.transactions)
+    setData(d => ({ ...d, movements: result.movements, posTransactions: result.transactions }))
+    setImportOpen(false)
+    notify([
+      `${merged.added} transazioni POS importate`,
+      merged.skipped && `${merged.skipped} già presenti`,
+      result.matched && `${result.matched} accrediti ripartiti`,
+      result.mismatched && `${result.mismatched} con totale diverso`,
+    ].filter(Boolean).join(' · '))
+  }
+
+  /** Saves the POS side of a credit chosen by hand; the bank movement itself is not touched. */
+  const savePosAdjust = (movementId: string, txIds: string[], adjustments: PosAdjustment[]) => {
+    setData(d => {
+      const movements = d.movements.map(m => m.id === movementId
+        ? { ...m, posTxIds: txIds, posAdjustments: adjustments, posManual: true, churchId: txIds.length || adjustments.length ? '' : m.churchId }
+        : m)
+      return { ...d, movements, posTransactions: repairPosLinks(movements, d.posTransactions) }
+    })
+    setAdjusting(null)
+    notify(txIds.length || adjustments.length ? 'Ripartizione POS salvata' : 'Abbinamento POS annullato')
+  }
+
+  /** Saves supplier rules and the commission voce/church, then fills existing movements that are still empty. */
+  const saveSuppliers = (suppliers: Supplier[], feeCategoryId: string, feeChurchId: string, message: string) => {
+    const { movements, filled } = applySupplierRules(data.movements, suppliers, feeCategoryId, feeChurchId)
+    setData(d => ({ ...d, suppliers, supplierFeeCategoryId: feeCategoryId, feeChurchId, movements }))
+    notify(`${message}${filled ? ` · ${filled} movimenti compilati` : ''}`)
+  }
+
+  const saveSupplier = (supplier: Supplier) => {
+    const exists = data.suppliers.some(s => s.id === supplier.id)
+    saveSuppliers(exists ? data.suppliers.map(s => s.id === supplier.id ? supplier : s) : [...data.suppliers, supplier],
+      data.supplierFeeCategoryId, data.feeChurchId, exists ? 'Fornitore aggiornato' : 'Fornitore aggiunto')
+    setEditingSupplier(null)
+  }
+
+  const deleteSupplier = (supplier: Supplier) => {
+    if (!window.confirm(`Eliminare il fornitore “${supplier.name}”? I movimenti già compilati restano come sono.`)) return
+    setData(d => ({ ...d, suppliers: d.suppliers.filter(s => s.id !== supplier.id) }))
+    notify('Fornitore eliminato')
+  }
+
+  const setPosPartChurch =(movement: Movement, partKey: string, churchId: string) => {
+    if (partKey.startsWith('c:')) {
+      const comune = partKey.slice(2)
+      updateMovement(movement.id, { posChurchOverrides: { ...movement.posChurchOverrides, [comune]: churchId } })
+    } else {
+      const id = partKey.slice(2)
+      updateMovement(movement.id, { posAdjustments: (movement.posAdjustments || []).map(a => a.id === id ? { ...a, churchId } : a) })
+    }
+  }
+  const incoming = data.movements.filter(m => m.direction === 'in').reduce((s, m) => s + m.amount, 0)
+  const outgoing = data.movements.filter(m => m.direction === 'out').reduce((s, m) => s + m.amount, 0)
+
+  const saveEntity = (name: string, linkId?: string, cards: string[] = []) => {
+    if (!editing || !name.trim()) return
+    const key = editing.type
+    const id = editing.entity?.id || uid()
+    const patch = {
+      name: name.trim(),
+      ...(key === 'churches' ? { sectorId: linkId, cards } : key === 'categories' ? { groupId: linkId } : {}),
+    }
+    const list = data[key]
+    let next = editing.entity
+      ? list.map(x => x.id === id ? { ...x, ...patch } : x)
+      : [...list, { id, ...patch }]
+    let extra = ''
+    if (key === 'churches') {
+      // One card = one church: a card typed here is taken away from any other church.
+      const moved = next.filter(c => c.id !== id && c.cards?.some(card => cards.includes(card)))
+      next = next.map(c => c.id !== id && c.cards ? { ...c, cards: c.cards.filter(card => !cards.includes(card)) } : c)
+      const { movements, assigned } = applyCardRules(data.movements, next)
+      setData(d => ({ ...d, churches: next, movements }))
+      if (moved.length) extra += ` · carta tolta da ${moved.map(c => c.name).join(', ')}`
+      if (assigned) extra += ` · ${assigned} movimenti assegnati da carta`
+    } else {
+      setData(d => ({ ...d, [key]: next }))
+    }
+    setEditing(null)
+    notify((editing.entity ? 'Modifica salvata' : 'Nuovo elemento aggiunto') + extra)
+  }
+
+  const saveGroup = (name: string, kind: GroupKind) => {
+    if (!editingGroup || !name.trim()) return
+    const existing = editingGroup.group
+    setData(d => ({
+      ...d,
+      groups: existing
+        ? d.groups.map(g => g.id === existing.id ? { ...g, name: name.trim(), kind } : g)
+        : [...d.groups, { id: uid(), name: name.trim(), kind }],
+    }))
+    setEditingGroup(null)
+    notify(existing ? 'Gruppo aggiornato' : 'Nuovo gruppo aggiunto')
+  }
+
+  const setGroupKind = (id: string, kind: GroupKind) =>
+    setData(d => ({ ...d, groups: d.groups.map(g => g.id === id ? { ...g, kind } : g) }))
+
+  const deleteGroup = (group: Group) => {
+    if (!window.confirm(`Eliminare il gruppo “${group.name}”? Le sue voci resteranno, senza gruppo.`)) return
+    setData(d => ({
+      ...d,
+      groups: d.groups.filter(g => g.id !== group.id),
+      categories: d.categories.map(c => c.groupId === group.id ? { ...c, groupId: '' } : c),
+    }))
+    notify('Gruppo eliminato')
+  }
+
+  const deleteEntity = (type: 'churches' | 'categories' | 'sectors', entity: Entity) => {
+    if (!window.confirm(`Eliminare “${entity.name}”?`)) return
+    setData(d => ({
+      ...d,
+      [type]: d[type].filter(x => x.id !== entity.id),
+      churches: type === 'sectors' ? d.churches.map(c => c.sectorId === entity.id ? { ...c, sectorId: '' } : c) : d.churches,
+      movements: d.movements.map(m => ({
+        ...m,
+        churchId: type === 'churches' && m.churchId === entity.id ? '' : m.churchId,
+        categoryId: type === 'categories' && m.categoryId === entity.id ? '' : m.categoryId,
+      })),
+    }))
+    notify('Elemento eliminato')
+  }
+
+  const nav = [
+    { id: 'movements', label: 'Movimenti', icon: 'arrows' },
+    { id: 'balances', label: 'Saldi', icon: 'wallet' },
+    { id: 'churches', label: 'Chiese', icon: 'church' },
+    { id: 'categories', label: 'Voci contabili', icon: 'tags' },
+    { id: 'suppliers', label: 'Fornitori', icon: 'receipt' },
+    { id: 'sectors', label: 'Settori', icon: 'layers' },
+    { id: 'history', label: 'Storico', icon: 'clock' },
+  ] as const
+
+  return <div className="app-shell">
+    <aside className="sidebar">
+      <div className="brand"><div className="brand-mark"><Icon name="grid" size={17}/></div><span>Amministra</span></div>
+      <nav>
+        <p className="nav-title">GESTIONE</p>
+        {nav.map(item => <button key={item.id} onClick={() => setPage(item.id)}
+          className={cn('nav-item', page === item.id && 'active')}>
+          <Icon name={item.icon}/><span>{item.label}</span>
+          {item.id === 'movements' && <b>{data.movements.length}</b>}
+        </button>)}
+      </nav>
+      <button type="button" className={cn('sidebar-bottom drive-status', drive.status)} onClick={() => setDriveOpen(true)}>
+        <div className="storage"><Icon name={drive.connected ? 'cloud' : 'check'} size={14}/><span>{driveStatusTitle(drive.status, drive.connected)}</span></div>
+        <p>{driveStatusText(drive.status, drive.connected, drive.lastSync, drive.error)}</p>
+      </button>
+    </aside>
+
+    <main>
+      <header className="topbar">
+        <div className="mobile-brand"><div className="brand-mark"><Icon name="grid" size={16}/></div>Amministra</div>
+        <div className="period"><span>Periodo corrente</span><strong>Ottobre 2026</strong></div>
+        <button className={cn('drive-top', drive.status)} title={driveStatusTitle(drive.status, drive.connected)} onClick={() => setDriveOpen(true)}><Icon name="cloud" size={17}/></button>
+        <button className="primary" onClick={() => setImportOpen(true)}><Icon name="upload" size={17}/> Importa estratto</button>
+      </header>
+
+      {page === 'movements' ? <>
+        <section className="page-heading">
+          <div><p className="eyebrow">RICONCILIAZIONE MENSILE</p><h1>Movimenti bancari</h1><p>Assegna una chiesa e una voce contabile a ogni movimento.</p></div>
+          <div className="progress-card">
+            <div><strong>{done} di {data.movements.length}</strong><span>categorizzati</span></div>
+            <div className="progress-track"><i style={{ width: `${data.movements.length ? done / data.movements.length * 100 : 0}%` }}/></div>
+          </div>
+        </section>
+
+        <section className="stats">
+          <Stat label="Movimenti" value={String(data.movements.length)} note={`${data.movements.length - done} da completare`} tone="neutral"/>
+          <Stat label="Entrate" value={euro.format(incoming)} note={`${data.movements.filter(m => m.direction === 'in').length} operazioni`} tone="green"/>
+          <Stat label="Uscite" value={euro.format(outgoing)} note={`${data.movements.filter(m => m.direction === 'out').length} operazioni`} tone="red"/>
+          <Stat label="Saldo periodo" value={euro.format(incoming - outgoing)} note="Entrate meno uscite" tone="blue"/>
+        </section>
+
+        <section className="table-card">
+          <div className="toolbar">
+            <div className="search"><Icon name="search" size={17}/><input value={search} onChange={e => setSearch(e.target.value)} placeholder="Cerca descrizione..."/></div>
+            <div className="filters">
+              <label className="category-rule" title="Disattiva per scegliere qualsiasi voce">
+                <input type="checkbox" checked={restrictCategories} onChange={e => {
+                  setRestrictCategories(e.target.checked)
+                  localStorage.setItem('amministra-restrict-categories', String(e.target.checked))
+                }}/>
+                <span>Voci suggerite</span>
+              </label>
+              <select value={direction} onChange={e => setDirection(e.target.value)}><option value="all">Tutti i tipi</option><option value="in">Entrate</option><option value="out">Uscite</option></select>
+              <select value={status} onChange={e => setStatus(e.target.value)}><option value="all">Tutti gli stati</option><option value="todo">Da categorizzare</option><option value="done">Completati</option></select>
+            </div>
+          </div>
+          <div className="table-wrap">
+            <table>
+              <thead><tr><th>Data</th><th>Descrizione</th><th>Importo</th><th>Chiesa</th><th>Voce contabile</th><th>Stato</th></tr></thead>
+              <tbody>{filtered.map(m => {
+                const complete = isMovementComplete(m, lookup, restrictCategories)
+                const split = isSplit(m) ? posSplit(m, lookup.txById, data.churches) : null
+                const missingChurches = split ? split.parts.filter(p => !p.churchId).length : 0
+                const canAdjustPos = isPosMovement(m) || Boolean(split)
+                const misread = looksMisread(m.amount)
+                const supplier = expanded.has(m.id) ? matchSupplier(m, data.suppliers) : undefined
+                const fits = (c: Entity) => !restrictCategories || isCategoryEligible(c, data.groups, m.direction)
+                const selectedCategory = data.categories.find(c => c.id === m.categoryId)
+                const categoryIsEligible = selectedCategory && fits(selectedCategory)
+                const ungrouped = data.categories.filter(c => fits(c) && !data.groups.some(g => g.id === c.groupId))
+                const open = expanded.has(m.id)
+                const cards = [...new Set(extractCards(m))]
+                const source = data.imports.find(i => i.id === m.importId)
+                return <Fragment key={m.id}><tr className={cn(open && 'is-open')}>
+                  <td className="date-cell">{m.date}</td>
+                  <td><button type="button" className="description" aria-expanded={open} onClick={() => toggleExpanded(m.id)}
+                    title={[m.description, m.detail].filter(Boolean).join('\n')}>
+                    <span className="description-text"><strong>{m.description}</strong><span>{m.detail}</span></span>
+                    <span className="description-chevron"><Icon name="chevron" size={14}/></span>
+                  </button></td>
+                  <td className={cn('amount', m.direction === 'in' ? 'positive' : 'negative')}>{m.direction === 'in' ? '+' : '−'} {euro.format(m.amount)}
+                    {misread && <span className="amount-warning" title="Importo letto male da una versione precedente: elimina la riga e reimporta l'estratto">Importo da verificare</span>}</td>
+                  <td>{split
+                    ? <button type="button" className={cn('split-button', (missingChurches > 0 || split.difference !== 0) && 'warn')} onClick={() => setExpanded(prev => new Set(prev).add(m.id))}>
+                        <strong>{(() => {
+                          const churchParts = split.parts.filter(p => !p.adjustment).length
+                          const adjustmentParts = split.parts.length - churchParts
+                          return [churchParts && `${churchParts} ${churchParts === 1 ? 'chiesa' : 'chiese'}`,
+                            adjustmentParts && `${adjustmentParts} ${adjustmentParts === 1 ? 'rettifica' : 'rettifiche'}`].filter(Boolean).join(' + ')
+                        })()}</strong>
+                        <span>{split.difference !== 0 ? `Differenza ${euro.format(split.difference)}` : missingChurches ? `${missingChurches} da assegnare` : 'Ripartizione POS'}</span>
+                      </button>
+                    : <select className={cn('row-select', !m.churchId && 'empty')} value={m.churchId} onChange={e => chooseChurch(m, e.target.value)}><option value="">Seleziona chiesa</option>{data.churches.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}</select>}</td>
+                  <td><select className={cn('row-select', !categoryIsEligible && 'empty')} value={categoryIsEligible ? m.categoryId : ''} onChange={e => updateMovement(m.id, { categoryId: e.target.value })}>
+                    <option value="">Seleziona voce</option>
+                    {data.groups.map(g => {
+                      const items = data.categories.filter(c => c.groupId === g.id && fits(c))
+                      return items.length ? <optgroup key={g.id} label={g.name}>{items.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}</optgroup> : null
+                    })}
+                    {ungrouped.length > 0 && <optgroup label="Senza gruppo">{ungrouped.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}</optgroup>}
+                  </select></td>
+                  <td><span className={cn('status-pill', complete && 'complete')}>{complete ? <><Icon name="check" size={12}/> Completo</> : 'Da fare'}</span></td>
+                </tr>
+                {open && <tr className="detail-row"><td colSpan={6}>
+                  <div className={cn('detail-panel', m.direction === 'in' ? 'in' : 'out')}>
+                    <strong>{highlightCards(m.description)}</strong>
+                    {m.detail ? <p>{highlightCards(m.detail)}</p> : <p className="muted">Nessun dettaglio nell'estratto.</p>}
+                    <dl>
+                      <div><dt>Data contabile</dt><dd>{m.date}</dd></div>
+                      <div><dt>Data valuta</dt><dd>{m.valueDate || '—'}</dd></div>
+                      <div><dt>Importo</dt><dd className={m.direction === 'in' ? 'positive' : 'negative'}>{m.direction === 'in' ? '+' : '−'} {euro.format(m.amount)}</dd></div>
+                      {cards.map(card => {
+                        const owner = data.churches.find(c => c.cards?.includes(card))
+                        return <div key={card}><dt>Carta {shortCard(card)}</dt><dd>{owner ? owner.name : 'Non associata a una chiesa'}</dd></div>
+                      })}
+                      {source && <div><dt>File importato</dt><dd>{source.name}</dd></div>}
+                      {payoutDate(m) && <div><dt>Pagamento POS</dt><dd>{formatISO(payoutDate(m))}</dd></div>}
+                      {supplier && <div><dt>Fornitore</dt><dd>{supplier.name}</dd></div>}
+                    </dl>
+                    {(() => {
+                      const changes = drive.history.filter(h => h.movementIds?.includes(m.id)).slice(-3).reverse()
+                      return changes.length > 0 && <ul className="movement-history">
+                        {changes.map(h => <li key={h.id}><b>{h.user}</b> · {formatDateTime(h.at)} — {h.text.replace(/^Movimento .*?: /, '')}</li>)}
+                      </ul>
+                    })()}
+                    {misread && <p className="pos-note warn">Questo importo è stato letto male da una versione precedente (es. 1.768,77 € letto come 1,77 €). Elimina la riga e reimporta l'estratto.</p>}
+                    {canAdjustPos && <div className="pos-split">
+                      <div className="pos-split-head">
+                        <strong>Ripartizione POS</strong>
+                        <button type="button" className={split && split.difference === 0 ? 'secondary' : 'primary'} onClick={() => setAdjusting(m.id)}>Aggiusta POS</button>
+                      </div>
+                      {split ? <>
+                        <table className="pos-table"><tbody>
+                          {split.parts.map(part => <tr key={part.key}>
+                            <td>
+                              <select className={cn('row-select', !part.churchId && 'empty')} value={part.churchId} onChange={e => setPosPartChurch(m, part.key, e.target.value)}>
+                                <option value="">Seleziona chiesa</option>{data.churches.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
+                              </select>
+                              <small>{part.adjustment ? part.label : [
+                                normalizeText(part.label) !== normalizeText(data.churches.find(c => c.id === part.churchId)?.name || '') && `Nel file POS: ${part.label}`,
+                                `${part.count} ${part.count === 1 ? 'transazione' : 'transazioni'}`,
+                                !part.churchId && 'chiesa non trovata',
+                              ].filter(Boolean).join(' · ')}</small>
+                            </td>
+                            <td className="pos-amount">{euro.format(part.amount)}</td>
+                          </tr>)}
+                        </tbody></table>
+                        <div className="pos-totals">
+                          <span>Accredito estratto <b>{euro.format(m.amount)}</b></span>
+                          <span>POS <b>{euro.format(split.total)}</b></span>
+                          <span className={split.difference === 0 ? 'ok' : 'warn'}>Differenza <b>{euro.format(split.difference)}</b></span>
+                        </div>
+                      </> : <p className="pos-note">{data.posTransactions.length
+                        ? `Nessuna transazione POS abbinata${payoutDate(m) ? ` per il pagamento del ${formatISO(payoutDate(m))}` : ''}. Usa “Aggiusta POS” per sceglierle.`
+                        : 'Importa il file POS (foglio “Transazioni”) per ripartire questo accredito per chiesa.'}</p>}
+                    </div>}
+                  </div>
+                </td></tr>}
+                </Fragment>
+              })}</tbody>
+            </table>
+            {!filtered.length && <div className="empty-state"><Icon name="search" size={28}/><strong>Nessun movimento trovato</strong><span>Prova a modificare i filtri di ricerca.</span></div>}
+          </div>
+          <div className="table-footer"><span>{filtered.length} movimenti visualizzati</span><span>Le modifiche vengono salvate automaticamente</span></div>
+        </section>
+      </> : page === 'balances' ? <BalancesPage data={data} lookup={lookup} onOpening={() => setOpeningOpen(true)}/>
+      : page === 'history' ? <HistoryPage history={drive.history} connected={drive.connected} onConnect={() => setDriveOpen(true)}/>
+      : page === 'suppliers' ? <SuppliersPage data={data}
+        onAdd={() => setEditingSupplier({})}
+        onEdit={supplier => setEditingSupplier({ supplier })}
+        onDelete={deleteSupplier}
+        onFeeCategory={id => saveSuppliers(data.suppliers, id, data.feeChurchId, 'Voce commissioni aggiornata')}
+        onFeeChurch={id => saveSuppliers(data.suppliers, data.supplierFeeCategoryId, id, 'Chiesa commissioni aggiornata')}/>
+      : page === 'categories' ? <CategoriesPage data={data}
+        onAddGroup={() => setEditingGroup({})}
+        onEditGroup={group => setEditingGroup({ group })}
+        onDeleteGroup={deleteGroup}
+        onSetGroupKind={setGroupKind}
+        onAdd={groupId => setEditing({ type: 'categories', groupId })}
+        onEdit={entity => setEditing({ type: 'categories', entity })}
+        onDelete={entity => deleteEntity('categories', entity)}/>
+      : <RegistryPage type={page} data={data} lookup={lookup} onAdd={() => setEditing({ type: page })} onEdit={entity => setEditing({ type: page, entity })} onDelete={entity => deleteEntity(page, entity)}/>}
+    </main>
+
+    {importOpen && <ImportModal onClose={() => setImportOpen(false)} onImportPos={importPos} onImport={(movements, record) => {
+      const kept = data.movements.filter(m => m.importId !== 'demo')
+      const merged = mergeImported(kept, movements)
+      const pos = matchPosMovements(merged.added, data.posTransactions)
+      const carded = applyCardRules(pos.movements, data.churches)
+      const assigned = carded.assigned
+      const { movements: added, filled } = applySupplierRules(carded.movements, data.suppliers, data.supplierFeeCategoryId, data.feeChurchId)
+      const skipped = merged.skipped
+      setImportOpen(false)
+      if (!added.length) { notify('Nessun movimento nuovo: tutte le righe erano già presenti'); return }
+      setData(d => ({
+        ...d,
+        movements: [...added, ...d.movements.filter(m => m.importId !== 'demo')],
+        imports: [{ ...record, count: added.length }, ...d.imports.filter(i => i.id !== 'demo')],
+        posTransactions: pos.transactions,
+      }))
+      notify([
+        `${added.length} movimenti importati`,
+        skipped && `${skipped} doppioni ignorati`,
+        assigned && `${assigned} chiese da carta`,
+        filled && `${filled} da fornitori e commissioni`,
+        pos.matched && `${pos.matched} accrediti POS ripartiti`,
+        pos.mismatched && `${pos.mismatched} POS con totale diverso`,
+      ].filter(Boolean).join(' · '))
+    }}/>}
+    {adjusting && (() => {
+      const movement = data.movements.find(m => m.id === adjusting)
+      return movement && <PosAdjustModal movement={movement} data={data} lookup={lookup}
+        onClose={() => setAdjusting(null)} onSave={(txIds, adjustments) => savePosAdjust(movement.id, txIds, adjustments)}/>
+    })()}
+    {editing && <EntityModal type={editing.type} entity={editing.entity} initialGroupId={editing.groupId} sectors={data.sectors} groups={data.groups} onClose={() => setEditing(null)} onSave={saveEntity}/>}
+    {driveOpen && <DriveModal drive={drive} onClose={() => setDriveOpen(false)}/>}
+    {openingOpen && <OpeningModal data={data} onClose={() => setOpeningOpen(false)} onSave={(openingDate, amounts) => {
+      setData(d => ({ ...d, openingDate, sectors: d.sectors.map(s => ({ ...s, openingBalance: amounts[s.id] || 0 })) }))
+      setOpeningOpen(false)
+      notify('Saldi di apertura salvati')
+    }}/>}
+    {editingSupplier && <SupplierModal supplier={editingSupplier.supplier} data={data}
+      onClose={() => setEditingSupplier(null)} onSave={saveSupplier}/>}
+    {editingGroup && <GroupModal group={editingGroup.group} onClose={() => setEditingGroup(null)} onSave={saveGroup}/>}
+    {cardSuggestion && <div className={cn('card-suggestion', toast && 'above-toast')} role="dialog" aria-label="Ricordare la carta?">
+      <div className="card-suggestion-text">
+        <strong>Carta {cardSuggestion.cards.map(shortCard).join(', ')} trovata nel movimento</strong>
+        <span>Ricordarla per {data.churches.find(c => c.id === cardSuggestion.churchId)?.name}?</span>
+        {cardSuggestion.pending > 0 && <small>{cardSuggestion.pending === 1 ? '1 altro movimento senza chiesa la contiene' : `${cardSuggestion.pending} altri movimenti senza chiesa la contengono`}</small>}
+      </div>
+      <div className="card-suggestion-actions">
+        <button className="secondary" onClick={declineCards}>No</button>
+        <button className="primary" onClick={learnCards}>Ricorda</button>
+      </div>
+    </div>}
+    {toast && <div className="toast"><Icon name="check" size={16}/>{toast}</div>}
+  </div>
+}
+
+function Stat({ label, value, note, tone }: { label: string; value: string; note: string; tone: string }) {
+  return <div className="stat-card"><div className={cn('stat-dot', tone)}/><div><span>{label}</span><strong>{value}</strong><small>{note}</small></div></div>
+}
+
+function RegistryPage({ type, data, lookup, onAdd, onEdit, onDelete }: {
+  type: 'churches' | 'categories' | 'sectors'; data: DataState; lookup: Lookup; onAdd: () => void; onEdit: (x: Entity) => void; onDelete: (x: Entity) => void
+}) {
+  const [query, setQuery] = useState('')
+  const meta = {
+    churches: { eyebrow: 'ANAGRAFICHE', title: 'Chiese', text: 'Gestisci le chiese e assegna ciascuna al settore di competenza.', button: 'Aggiungi chiesa', icon: 'church' },
+    categories: { eyebrow: 'CONFIGURAZIONE', title: 'Voci contabili', text: 'Personalizza le categorie disponibili per classificare entrate e uscite.', button: 'Aggiungi voce', icon: 'tags' },
+    sectors: { eyebrow: 'ORGANIZZAZIONE', title: 'Settori', text: 'Crea i settori territoriali da associare alle chiese.', button: 'Aggiungi settore', icon: 'layers' },
+  }[type]
+  const items = data[type].filter(x => x.name.toLowerCase().includes(query.toLowerCase()))
+  return <>
+    <section className="page-heading registry-heading">
+      <div><p className="eyebrow">{meta.eyebrow}</p><h1>{meta.title}</h1><p>{meta.text}</p></div>
+      <button className="primary" onClick={onAdd}><Icon name="plus" size={17}/>{meta.button}</button>
+    </section>
+    <section className="registry-card">
+      <div className="registry-tools">
+        <div className="search"><Icon name="search" size={17}/><input value={query} onChange={e => setQuery(e.target.value)} placeholder={`Cerca in ${meta.title.toLowerCase()}...`}/></div>
+        <span>{data[type].length} elementi</span>
+      </div>
+      <div className="registry-list">
+        {items.map(item => {
+          const sector = data.sectors.find(s => s.id === item.sectorId)
+          const usage = type === 'churches' ? data.movements.filter(m => movementChurchIds(m, lookup).includes(item.id)).length
+            : type === 'categories' ? data.movements.filter(m => m.categoryId === item.id).length
+            : data.churches.filter(c => c.sectorId === item.id).length
+          return <div className="registry-row" key={item.id}>
+            <div className="entity-icon"><Icon name={meta.icon}/></div>
+            <div className="entity-name"><strong>{item.name}</strong>
+              <span>{type === 'churches' ? `${sector?.name || 'Nessun settore'} · ${item.cards?.length ? `Carte: ${item.cards.map(shortCard).join(', ')}` : 'Nessuna carta'}` : type === 'sectors' ? `${usage} chiese associate` : `${usage} movimenti associati`}</span>
+            </div>
+            {type === 'churches' && <span className={cn('sector-badge', !sector && 'muted')}>{sector?.name || 'Da assegnare'}</span>}
+            <div className="row-actions"><button title="Modifica" onClick={() => onEdit(item)}><Icon name="edit" size={17}/></button><button title="Elimina" className="danger" onClick={() => onDelete(item)}><Icon name="trash" size={17}/></button></div>
+          </div>
+        })}
+      </div>
+    </section>
+  </>
+}
+
+function CategoriesPage({ data, onAddGroup, onEditGroup, onDeleteGroup, onSetGroupKind, onAdd, onEdit, onDelete }: {
+  data: DataState
+  onAddGroup: () => void; onEditGroup: (g: Group) => void; onDeleteGroup: (g: Group) => void
+  onSetGroupKind: (id: string, kind: GroupKind) => void
+  onAdd: (groupId?: string) => void; onEdit: (x: Entity) => void; onDelete: (x: Entity) => void
+}) {
+  const [query, setQuery] = useState('')
+  const q = query.trim().toLowerCase()
+  const matches = (c: Entity) => c.name.toLowerCase().includes(q)
+  const ungrouped = data.categories.filter(c => !data.groups.some(g => g.id === c.groupId))
+  type Section = { group?: Group; items: Entity[] }
+  const all: Section[] = [
+    ...data.groups.map(group => ({ group, items: data.categories.filter(c => c.groupId === group.id) })),
+    ...(ungrouped.length ? [{ items: ungrouped }] : []),
+  ]
+  const sections = all
+    .map(s => ({ ...s, items: q && !s.group?.name.toLowerCase().includes(q) ? s.items.filter(matches) : s.items }))
+    .filter(s => !q || s.items.length || s.group?.name.toLowerCase().includes(q))
+
+  return <>
+    <section className="page-heading registry-heading">
+      <div><p className="eyebrow">CONFIGURAZIONE</p><h1>Voci contabili</h1><p>Organizza le voci in gruppi e indica per ogni gruppo se vale per entrate, uscite o entrambe.</p></div>
+      <div className="heading-actions">
+        <button className="secondary" onClick={onAddGroup}><Icon name="plus" size={17}/>Aggiungi gruppo</button>
+        <button className="primary" onClick={() => onAdd()}><Icon name="plus" size={17}/>Aggiungi voce</button>
+      </div>
+    </section>
+    <section className="registry-card">
+      <div className="registry-tools">
+        <div className="search"><Icon name="search" size={17}/><input value={query} onChange={e => setQuery(e.target.value)} placeholder="Cerca voci o gruppi..."/></div>
+        <span>{data.groups.length} gruppi · {data.categories.length} voci</span>
+      </div>
+      {sections.map(({ group, items }) => <div className="group-section" key={group?.id || 'none'}>
+        <div className="group-header">
+          <div className="group-title"><strong>{group?.name || 'Senza gruppo'}</strong><span>{items.length} voci</span></div>
+          {group ? <>
+            <div className="kind-toggle" role="radiogroup" aria-label={`Tipo del gruppo ${group.name}`}>
+              {groupKinds.map(kind => <button key={kind} role="radio" aria-checked={group.kind === kind}
+                className={cn(kind, group.kind === kind && 'active')} onClick={() => onSetGroupKind(group.id, kind)}>{groupKindLabel[kind]}</button>)}
+            </div>
+            <div className="row-actions">
+              <button title="Aggiungi voce al gruppo" onClick={() => onAdd(group.id)}><Icon name="plus" size={17}/></button>
+              <button title="Modifica gruppo" onClick={() => onEditGroup(group)}><Icon name="edit" size={17}/></button>
+              <button title="Elimina gruppo" className="danger" onClick={() => onDeleteGroup(group)}><Icon name="trash" size={17}/></button>
+            </div>
+          </> : <span className="group-note">Proposte sia per entrate sia per uscite</span>}
+        </div>
+        <div className="registry-list">
+          {items.map(item => {
+            const usage = data.movements.filter(m => m.categoryId === item.id).length
+            return <div className="registry-row" key={item.id}>
+              <div className="entity-icon"><Icon name="tags"/></div>
+              <div className="entity-name"><strong>{item.name}</strong><span>{usage} movimenti associati</span></div>
+              <div className="row-actions"><button title="Modifica" onClick={() => onEdit(item)}><Icon name="edit" size={17}/></button><button title="Elimina" className="danger" onClick={() => onDelete(item)}><Icon name="trash" size={17}/></button></div>
+            </div>
+          })}
+          {!items.length && <p className="group-empty">Nessuna voce in questo gruppo.</p>}
+        </div>
+      </div>)}
+      {!sections.length && <div className="empty-state"><Icon name="search" size={28}/><strong>Nessuna voce trovata</strong><span>Prova a modificare la ricerca.</span></div>}
+    </section>
+  </>
+}
+
+const formatDateTime = (iso: string) => {
+  const d = new Date(iso)
+  return Number.isNaN(d.getTime()) ? iso : new Intl.DateTimeFormat('it-IT', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' }).format(d)
+}
+const formatTime = (d: Date) => new Intl.DateTimeFormat('it-IT', { hour: '2-digit', minute: '2-digit' }).format(d)
+
+function driveStatusTitle(status: DriveStatus, connected: boolean) {
+  if (!connected) return status === 'connecting' ? 'Collegamento a Drive…' : 'Salvataggio locale attivo'
+  return { off: 'Google Drive', connecting: 'Collegamento a Drive…', saving: 'Salvataggio su Drive…', saved: 'Salvato su Google Drive', reconnect: 'Drive da riconnettere', error: 'Errore Google Drive' }[status]
+}
+
+function driveStatusText(status: DriveStatus, connected: boolean, lastSync: Date | null, error: string) {
+  if (!connected) return 'I dati restano su questo browser. Clicca per collegare Google Drive.'
+  if (status === 'reconnect') return "L'accesso a Google è scaduto: clicca per rinnovarlo. Le modifiche restano qui intanto."
+  if (status === 'error') return error || 'Riprovo tra poco.'
+  return lastSync ? `Ultima sincronizzazione alle ${formatTime(lastSync)}` : 'Sincronizzazione in corso'
+}
+
+type DriveSync = ReturnType<typeof useDriveSync<DataState>>
+
+function DriveModal({ drive, onClose }: { drive: DriveSync; onClose: () => void }) {
+  const [step, setStep] = useState<'main' | 'choose'>('main')
+  const [busy, setBusy] = useState(false)
+  const run = async (action: () => Promise<unknown>) => { setBusy(true); try { await action() } finally { setBusy(false) } }
+  const openShared = () => run(async () => {
+    const id = await drive.pickFile()
+    if (id && window.confirm('I dati di questo browser verranno sostituiti da quelli del file condiviso. Continuare?') && await drive.openFile(id)) onClose()
+  })
+  return <div className="modal-backdrop" onMouseDown={e => e.target === e.currentTarget && onClose()}>
+    <div className="modal small-modal">
+      <div className="modal-header"><div><span>CONDIVISIONE</span><h2>Google Drive</h2><p>I dati dell'app in un file condiviso su Drive: più persone vedono e modificano gli stessi dati.</p></div><button onClick={onClose}><Icon name="close"/></button></div>
+      <div className="modal-body drive-body">
+        {!drive.configured ? <div className="info-box"><Icon name="cloud" size={17}/><div><strong>Google Drive non ancora configurato</strong>
+          <span>Servono VITE_GOOGLE_CLIENT_ID, VITE_GOOGLE_API_KEY e VITE_GOOGLE_APP_ID nel file .env (e nelle Environment Variables di Vercel). Intanto i dati restano su questo browser.</span></div></div>
+        : drive.connected ? <>
+          <dl className="drive-facts">
+            <div><dt>Stato</dt><dd>{driveStatusTitle(drive.status, true)}</dd></div>
+            <div><dt>Account</dt><dd>{drive.user || '—'}</dd></div>
+            <div><dt>Ultima sincronizzazione</dt><dd>{drive.lastSync ? formatTime(drive.lastSync) : '—'}</dd></div>
+          </dl>
+          {drive.error && <div className="error-box">{drive.error}</div>}
+          <p className="pos-note">Le modifiche si salvano da sole dopo pochi secondi e quelle degli altri arrivano ogni 20 secondi. Se due persone lavorano insieme le modifiche si uniscono; lo storico registra chi ha fatto cosa.</p>
+          <div className="drive-actions">
+            {drive.status === 'reconnect' && <button className="primary" disabled={busy} onClick={() => run(drive.reconnect)}>Rinnova accesso</button>}
+            <button className="secondary" disabled={busy} onClick={() => run(drive.syncNow)}>Sincronizza ora</button>
+            {!drive.fileId.startsWith('fake-') && <a className="secondary" href={`https://drive.google.com/file/d/${drive.fileId}/view`} target="_blank" rel="noreferrer">Apri su Drive</a>}
+            <button className="secondary danger-text" disabled={busy} onClick={() => { if (window.confirm('Scollegare Google Drive da questo browser? I dati restano qui e sul file Drive.')) { drive.disconnect(); onClose() } }}>Scollega</button>
+          </div>
+        </> : step === 'main' ? <>
+          <p className="pos-note">Accedi con il tuo account Google. L'app potrà vedere solo il proprio file di dati, non il resto del tuo Drive.</p>
+          {drive.error && <div className="error-box">{drive.error}</div>}
+          <div className="drive-actions"><button className="primary" disabled={busy} onClick={() => run(async () => { if (await drive.signIn()) setStep('choose') })}>Accedi con Google</button></div>
+        </> : <>
+          <p className="pos-note">Collegato come <b>{drive.user}</b>. Cosa vuoi fare?</p>
+          {drive.error && <div className="error-box">{drive.error}</div>}
+          <div className="drive-choices">
+            <button type="button" className="drive-choice" disabled={busy} onClick={() => run(async () => { if (await drive.createFile()) onClose() })}>
+              <strong>Crea il file su Drive</strong><span>Sei la prima persona: i dati di questo browser vanno in Drive, cartella “Amministra”. Poi condividi la cartella con gli altri come Editor.</span>
+            </button>
+            <button type="button" className="drive-choice" disabled={busy} onClick={openShared}>
+              <strong>Apri il file condiviso</strong><span>Qualcuno ha già creato il file e l'ha condiviso con te: sceglilo (“amministra-dati.json”). I dati di questo browser verranno sostituiti.</span>
+            </button>
+          </div>
+        </>}
+      </div>
+      <div className="modal-footer"><button className="secondary" onClick={onClose}>Chiudi</button></div>
+    </div>
+  </div>
+}
+
+function HistoryPage({ history, connected, onConnect }: { history: HistoryEntry[]; connected: boolean; onConnect: () => void }) {
+  const [query, setQuery] = useState('')
+  const [person, setPerson] = useState('')
+  const people = [...new Set(history.map(h => h.user))].sort()
+  const q = query.trim().toLowerCase()
+  const items = history.filter(h => (!person || h.user === person) && (!q || h.text.toLowerCase().includes(q))).slice().reverse()
+  const [limit, setLimit] = useState(200)
+  return <>
+    <section className="page-heading registry-heading">
+      <div><p className="eyebrow">CONTROLLO</p><h1>Storico modifiche</h1><p>Chi ha cambiato cosa e quando, per tutte le persone che lavorano sul file condiviso.</p></div>
+    </section>
+    <section className="registry-card">
+      {!connected ? <div className="empty-state"><Icon name="clock" size={28}/><strong>Storico disponibile con Google Drive</strong>
+        <span>Lo storico viene salvato nel file condiviso su Drive.</span><button className="primary" onClick={onConnect}>Collega Google Drive</button></div>
+      : <>
+        <div className="registry-tools">
+          <div className="search"><Icon name="search" size={17}/><input value={query} onChange={e => setQuery(e.target.value)} placeholder="Cerca nelle modifiche..."/></div>
+          <div className="filters">
+            <select value={person} onChange={e => setPerson(e.target.value)}><option value="">Tutte le persone</option>{people.map(p => <option key={p} value={p}>{p}</option>)}</select>
+          </div>
+          <span>{items.length} modifiche</span>
+        </div>
+        <ol className="history-list">
+          {items.slice(0, limit).map(h => <li key={h.id}>
+            <span className="history-when">{formatDateTime(h.at)}</span>
+            <span className="history-who">{h.user}</span>
+            <span className="history-what">{h.text}</span>
+          </li>)}
+        </ol>
+        {items.length > limit && <button type="button" className="link-button" onClick={() => setLimit(l => l + 200)}>Mostra altre modifiche</button>}
+        {!items.length && <div className="empty-state"><Icon name="search" size={28}/><strong>Nessuna modifica trovata</strong><span>Prova a cambiare i filtri.</span></div>}
+      </>}
+    </section>
+  </>
+}
+
+const monthName = (year: number, month: number) =>
+  new Intl.DateTimeFormat('it-IT', { month: 'long', year: 'numeric' }).format(new Date(year, month - 1, 1)).replace(/^./, x => x.toUpperCase())
+
+/** Sector "virtual accounts": opening balance, flows of the selected period, final balance. */
+function BalancesPage({ data, lookup, onOpening }: { data: DataState; lookup: Lookup; onOpening: () => void }) {
+  const latest = useMemo(() => data.movements.map(m => bankDateISO(m.date)).filter(Boolean).sort().at(-1) || new Date().toISOString().slice(0, 10), [data.movements])
+  const [mode, setMode] = useState<'month' | 'custom'>('month')
+  const [ym, setYm] = useState(() => ({ year: Number(latest.slice(0, 4)), month: Number(latest.slice(5, 7)) }))
+  const [custom, setCustom] = useState(() => monthRange(Number(latest.slice(0, 4)), Number(latest.slice(5, 7))))
+  const [openSector, setOpenSector] = useState<string | null>(null)
+  const period = mode === 'month' ? monthRange(ym.year, ym.month) : custom
+  const shiftMonth = (delta: number) => setYm(({ year, month }) => {
+    const n = year * 12 + (month - 1) + delta
+    return { year: Math.floor(n / 12), month: (n % 12) + 1 }
+  })
+  const validRange = Boolean(period.from && period.to && period.from <= period.to)
+  const result = useMemo(() => validRange ? sectorBalances({
+    movements: data.movements, sectors: data.sectors, churches: data.churches, txById: lookup.txById,
+    openingDate: data.openingDate, from: period.from, to: period.to,
+  }) : null, [data.movements, data.sectors, data.churches, data.openingDate, lookup.txById, period.from, period.to, validRange])
+
+  const sectorName = (id: string) => id === UNASSIGNED ? 'Non assegnato' : data.sectors.find(s => s.id === id)?.name || 'Settore eliminato'
+  const churchName = (id: string) => id ? data.churches.find(c => c.id === id)?.name || 'Chiesa eliminata' : 'Senza chiesa'
+  const money = (n: number, signed = false) => <span className={cn('money', signed && n < 0 && 'neg')}>{euro.format(n)}</span>
+  const rows = (result?.rows || []).filter(r => r.sectorId !== UNASSIGNED || r.initial || r.in || r.out)
+    .sort((a, b) => a.sectorId === UNASSIGNED ? 1 : b.sectorId === UNASSIGNED ? -1 : sectorName(a.sectorId).localeCompare(sectorName(b.sectorId)))
+
+  return <>
+    <section className="page-heading registry-heading">
+      <div><p className="eyebrow">CONTI VIRTUALI</p><h1>Saldi per settore</h1><p>Saldo iniziale, entrate e uscite del periodo e saldo finale di ogni settore, calcolati dai movimenti categorizzati.</p></div>
+      <button className="secondary" onClick={onOpening}><Icon name="edit" size={16}/>Saldi di apertura</button>
+    </section>
+    <section className="registry-card">
+      <div className="registry-tools period-tools">
+        <div className="kind-toggle" role="radiogroup" aria-label="Tipo di periodo">
+          <button role="radio" aria-checked={mode === 'month'} className={cn('both', mode === 'month' && 'active')} onClick={() => setMode('month')}>Mese</button>
+          <button role="radio" aria-checked={mode === 'custom'} className={cn('both', mode === 'custom' && 'active')} onClick={() => setMode('custom')}>Personalizzato</button>
+        </div>
+        {mode === 'month' ? <div className="month-picker">
+          <button title="Mese precedente" onClick={() => shiftMonth(-1)}><Icon name="chevron" size={16}/></button>
+          <strong>{monthName(ym.year, ym.month)}</strong>
+          <button title="Mese successivo" onClick={() => shiftMonth(1)}><Icon name="chevron" size={16}/></button>
+        </div> : <div className="range-picker">
+          <label>Dal <input type="date" value={custom.from} onChange={e => setCustom(c => ({ ...c, from: e.target.value }))}/></label>
+          <label>Al <input type="date" value={custom.to} onChange={e => setCustom(c => ({ ...c, to: e.target.value }))}/></label>
+        </div>}
+        <span>Apertura al {formatISO(data.openingDate)}</span>
+      </div>
+      {!validRange && <p className="balance-note warn">Scegli un periodo valido (la data “dal” deve precedere la data “al”).</p>}
+      {validRange && period.from < data.openingDate && <p className="balance-note warn">Il periodo inizia prima della data di apertura: i movimenti prima del {formatISO(data.openingDate)} non sono conteggiati.</p>}
+      {result && <>
+        <div className="table-wrap">
+          <table className="balance-table">
+            <thead><tr><th>Settore</th><th>Saldo iniziale</th><th>Entrate</th><th>Uscite</th><th>Saldo finale</th></tr></thead>
+            <tbody>{rows.map(r => {
+              const isOpen = openSector === r.sectorId
+              const unassigned = r.sectorId === UNASSIGNED
+              return <Fragment key={r.sectorId || 'none'}>
+                <tr className={cn(unassigned && 'unassigned', isOpen && 'is-open')}>
+                  <td><button type="button" className="sector-toggle" aria-expanded={isOpen} onClick={() => setOpenSector(isOpen ? null : r.sectorId)}>
+                    <span className="description-chevron"><Icon name="chevron" size={14}/></span>
+                    <span><strong>{sectorName(r.sectorId)}</strong><small>{unassigned ? `${result.unassignedTodo} movimenti senza chiesa o settore` : `${r.movements} movimenti nel periodo`}</small></span>
+                  </button></td>
+                  <td>{money(r.initial, true)}</td>
+                  <td className="positive">{money(r.in)}</td>
+                  <td className="negative">{money(r.out)}</td>
+                  <td className="final">{money(r.final, true)}</td>
+                </tr>
+                {isOpen && <tr className="detail-row"><td colSpan={5}>
+                  <div className="balance-detail">
+                    <div>
+                      <h3>Per chiesa</h3>
+                      {r.byChurch.size ? <table className="mini-table"><thead><tr><th></th><th>Entrate</th><th>Uscite</th><th>Netto</th></tr></thead><tbody>
+                        {[...r.byChurch.entries()].sort((a, b) => churchName(a[0]).localeCompare(churchName(b[0]))).map(([id, f]) =>
+                          <tr key={id || 'none'}><td>{churchName(id)}</td><td>{money(f.in)}</td><td>{money(f.out)}</td><td>{money(round2(f.in - f.out), true)}</td></tr>)}
+                      </tbody></table> : <p className="pos-note">Nessun movimento nel periodo.</p>}
+                    </div>
+                    <div>
+                      <h3>Per voce</h3>
+                      {r.byCategory.size ? <table className="mini-table"><thead><tr><th></th><th>Entrate</th><th>Uscite</th></tr></thead><tbody>
+                        {[...r.byCategory.entries()].sort((a, b) => (categoryLabel(data, a[0]) || '~').localeCompare(categoryLabel(data, b[0]) || '~')).map(([id, f]) =>
+                          <tr key={id || 'none'}><td>{categoryLabel(data, id) || 'Senza voce'}</td><td>{money(f.in)}</td><td>{money(f.out)}</td></tr>)}
+                      </tbody></table> : <p className="pos-note">Nessun movimento nel periodo.</p>}
+                    </div>
+                  </div>
+                </td></tr>}
+              </Fragment>
+            })}</tbody>
+            <tfoot><tr><td>Totale</td><td>{money(result.total.initial, true)}</td><td>{money(result.total.in)}</td><td>{money(result.total.out)}</td><td>{money(result.total.final, true)}</td></tr></tfoot>
+          </table>
+        </div>
+        <div className="table-footer">
+          <span className={result.balanced ? 'ok-text' : 'warn-text'}>{result.balanced
+            ? `Quadratura con l'estratto: entrate ${euro.format(result.bank.in)} · uscite ${euro.format(result.bank.out)}`
+            : `Attenzione: i totali non coincidono con l'estratto (entrate ${euro.format(result.bank.in)} · uscite ${euro.format(result.bank.out)})`}</span>
+          <span>{formatISO(period.from)} – {formatISO(period.to)}</span>
+        </div>
+      </>}
+    </section>
+  </>
+}
+
+function OpeningModal({ data, onClose, onSave }: {
+  data: DataState; onClose: () => void; onSave: (openingDate: string, amounts: Record<string, number>) => void
+}) {
+  const [date, setDate] = useState(data.openingDate)
+  const [texts, setTexts] = useState<Record<string, string>>(() =>
+    Object.fromEntries(data.sectors.map(s => [s.id, s.openingBalance ? String(s.openingBalance).replace('.', ',') : ''])))
+  const amounts = Object.fromEntries(data.sectors.map(s => [s.id, parseSignedAmount(texts[s.id] || '')]))
+  const total = round2(Object.values(amounts).reduce((s, n) => s + n, 0))
+  return <div className="modal-backdrop" onMouseDown={e => e.target === e.currentTarget && onClose()}>
+    <div className="modal small-modal">
+      <div className="modal-header"><div><span>CONTI VIRTUALI</span><h2>Saldi di apertura</h2><p>Il saldo di ogni settore alla data di partenza. Da lì in poi i saldi sono calcolati dai movimenti.</p></div><button onClick={onClose}><Icon name="close"/></button></div>
+      <div className="modal-body">
+        <label className="field"><span>Data di partenza</span><input type="date" value={date} onChange={e => setDate(e.target.value)}/></label>
+        <div className="opening-list">
+          {data.sectors.map(s => <label key={s.id} className="opening-row"><span>{s.name}</span>
+            <input className="pos-input amount-input" inputMode="decimal" placeholder="0,00" value={texts[s.id] || ''} onChange={e => setTexts(t => ({ ...t, [s.id]: e.target.value }))}/></label>)}
+          {!data.sectors.length && <p className="pos-note">Nessun settore: creali nella pagina Settori.</p>}
+        </div>
+        <div className="opening-total"><span>Totale</span><b>{euro.format(total)}</b></div>
+      </div>
+      <div className="modal-footer"><button className="secondary" onClick={onClose}>Annulla</button><button className="primary" disabled={!date} onClick={() => onSave(date, amounts)}>Salva</button></div>
+    </div>
+  </div>
+}
+
+/** All voci as options, grouped like in the movements table. */
+function categoryOptions(data: Pick<DataState, 'categories' | 'groups'>) {
+  const ungrouped = data.categories.filter(c => !data.groups.some(g => g.id === c.groupId))
+  return <>
+    {data.groups.map(g => {
+      const items = data.categories.filter(c => c.groupId === g.id)
+      return items.length ? <optgroup key={g.id} label={g.name}>{items.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}</optgroup> : null
+    })}
+    {ungrouped.length > 0 && <optgroup label="Senza gruppo">{ungrouped.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}</optgroup>}
+  </>
+}
+
+function categoryLabel(data: Pick<DataState, 'categories' | 'groups'>, id: string) {
+  const category = data.categories.find(c => c.id === id)
+  if (!category) return ''
+  const group = data.groups.find(g => g.id === category.groupId)
+  return group ? `${group.name} · ${category.name}` : category.name
+}
+
+function SuppliersPage({ data, onAdd, onEdit, onDelete, onFeeCategory, onFeeChurch }: {
+  data: DataState; onAdd: () => void; onEdit: (s: Supplier) => void; onDelete: (s: Supplier) => void
+  onFeeCategory: (id: string) => void; onFeeChurch: (id: string) => void
+}) {
+  const [query, setQuery] = useState('')
+  const q = normalizeWords(query)
+  const churchName = (id: string) => data.churches.find(c => c.id === id)?.name || ''
+  const items = data.suppliers
+    .filter(s => !q || normalizeWords(`${s.name} ${churchName(s.churchId)} ${categoryLabel(data, s.categoryId)}`).includes(q))
+    .sort((a, b) => a.name.localeCompare(b.name))
+  const usage = useMemo(() => {
+    const count = new Map<string, number>()
+    for (const m of data.movements) {
+      const s = matchSupplier(m, data.suppliers)
+      if (s) count.set(s.id, (count.get(s.id) || 0) + 1)
+    }
+    return count
+  }, [data.movements, data.suppliers])
+
+  return <>
+    <section className="page-heading registry-heading">
+      <div><p className="eyebrow">AUTOMATISMI</p><h1>Fornitori</h1><p>Spese ripetitive già note, come gli affitti: il nome del beneficiario nell'estratto dà la chiesa e la voce.</p></div>
+      <button className="primary" onClick={onAdd}><Icon name="plus" size={17}/>Aggiungi fornitore</button>
+    </section>
+    <section className="registry-card">
+      <div className="registry-tools">
+        <div className="search"><Icon name="search" size={17}/><input value={query} onChange={e => setQuery(e.target.value)} placeholder="Cerca fornitore, chiesa o voce..."/></div>
+        <label className="fee-setting" title="Vale per tutte le righe “Commissioni” dell'estratto, anche senza fornitore"><span>Voce per tutte le commissioni</span>
+          <select className={cn('row-select', !data.supplierFeeCategoryId && 'empty')} value={data.supplierFeeCategoryId} onChange={e => onFeeCategory(e.target.value)}>
+            <option value="">Nessuna (solo la chiesa)</option>{categoryOptions(data)}
+          </select>
+        </label>
+        <label className="fee-setting" title="Tutte le righe “Commissioni” vanno su questa chiesa"><span>Chiesa per tutte le commissioni</span>
+          <select className={cn('row-select', !data.feeChurchId && 'empty')} value={data.feeChurchId} onChange={e => onFeeChurch(e.target.value)}>
+            <option value="">Quella del fornitore</option>{data.churches.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
+          </select>
+        </label>
+      </div>
+      <div className="registry-list">
+        {items.map(s => {
+          const church = churchName(s.churchId)
+          const voce = categoryLabel(data, s.categoryId)
+          const n = usage.get(s.id) || 0
+          return <div className="registry-row" key={s.id}>
+            <div className="entity-icon"><Icon name="receipt"/></div>
+            <div className="entity-name"><strong>{s.name}</strong>
+              <span>{church || 'Chiesa da scegliere'} · {voce || 'Nessuna voce'}{voce && s.keywords.trim() ? ` (solo se c'è: ${s.keywords})` : ''}</span>
+            </div>
+            <span className={cn('sector-badge', !n && 'muted')}>{n} {n === 1 ? 'movimento' : 'movimenti'}</span>
+            <div className="row-actions"><button title="Modifica" onClick={() => onEdit(s)}><Icon name="edit" size={17}/></button><button title="Elimina" className="danger" onClick={() => onDelete(s)}><Icon name="trash" size={17}/></button></div>
+          </div>
+        })}
+        {!items.length && <div className="empty-state"><Icon name="search" size={28}/><strong>Nessun fornitore trovato</strong><span>Prova a modificare la ricerca.</span></div>}
+      </div>
+    </section>
+  </>
+}
+
+function SupplierModal({ supplier, data, onClose, onSave }: {
+  supplier?: Supplier; data: DataState; onClose: () => void; onSave: (s: Supplier) => void
+}) {
+  const [name, setName] = useState(supplier?.name || '')
+  const [churchId, setChurchId] = useState(supplier?.churchId || '')
+  const [categoryId, setCategoryId] = useState(supplier?.categoryId || '')
+  const [keywords, setKeywords] = useState(supplier?.keywords ?? '')
+  return <div className="modal-backdrop" onMouseDown={e => e.target === e.currentTarget && onClose()}>
+    <div className="modal small-modal">
+      <div className="modal-header"><div><span>{supplier ? 'MODIFICA' : 'NUOVO FORNITORE'}</span><h2>{supplier ? 'Modifica fornitore' : 'Aggiungi fornitore'}</h2></div><button onClick={onClose}><Icon name="close"/></button></div>
+      <div className="modal-body">
+        <label className="field"><span>Nome del beneficiario</span><input autoFocus value={name} onChange={e => setName(e.target.value)} placeholder="Es. RHANNOUDI KHALID"/>
+          <small className="field-hint">Come compare dopo “Beneficiario” nell'estratto. Bastano le parole che lo distinguono.</small></label>
+        <label className="field"><span>Chiesa</span><select value={churchId} onChange={e => setChurchId(e.target.value)}>
+          <option value="">Seleziona chiesa</option>{data.churches.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}</select></label>
+        <label className="field"><span>Voce</span><select value={categoryId} onChange={e => setCategoryId(e.target.value)}>
+          <option value="">Nessuna (solo la chiesa)</option>{categoryOptions(data)}</select></label>
+        <label className="field"><span>Metti la voce solo se la causale contiene</span><input value={keywords} onChange={e => setKeywords(e.target.value)} placeholder="Es. affitto, canone (vuoto = sempre)"/>
+          <small className="field-hint">Per gli altri pagamenti a questo fornitore viene messa solo la chiesa.</small></label>
+      </div>
+      <div className="modal-footer"><button className="secondary" onClick={onClose}>Annulla</button>
+        <button className="primary" disabled={!normalizeWords(name) || !churchId} onClick={() => onSave({ id: supplier?.id || uid(), name: name.trim(), churchId, categoryId, keywords: keywords.trim() })}>Salva</button></div>
+    </div>
+  </div>
+}
+
+function GroupModal({ group, onClose, onSave }: { group?: Group; onClose: () => void; onSave: (name: string, kind: GroupKind) => void }) {
+  const [name, setName] = useState(group?.name || '')
+  const [kind, setKind] = useState<GroupKind>(group?.kind || 'out')
+  return <div className="modal-backdrop" onMouseDown={e => e.target === e.currentTarget && onClose()}>
+    <div className="modal small-modal">
+      <div className="modal-header"><div><span>{group ? 'MODIFICA' : 'NUOVO GRUPPO'}</span><h2>{group ? 'Modifica gruppo' : 'Aggiungi gruppo'}</h2></div><button onClick={onClose}><Icon name="close"/></button></div>
+      <div className="modal-body">
+        <label className="field"><span>Nome</span><input autoFocus value={name} onChange={e => setName(e.target.value)} placeholder="Es. GIROCONTI"/></label>
+        <label className="field"><span>Tipo</span><select value={kind} onChange={e => setKind(e.target.value as GroupKind)}>
+          {groupKinds.map(k => <option key={k} value={k}>{groupKindLabel[k]}</option>)}
+        </select></label>
+      </div>
+      <div className="modal-footer"><button className="secondary" onClick={onClose}>Annulla</button><button className="primary" disabled={!name.trim()} onClick={() => onSave(name, kind)}>Salva</button></div>
+    </div>
+  </div>
+}
+
+function EntityModal({ type, entity, initialGroupId, sectors, groups, onClose, onSave }: {
+  type: 'churches' | 'categories' | 'sectors'; entity?: Entity; initialGroupId?: string; sectors: Entity[]; groups: Group[]
+  onClose: () => void; onSave: (name: string, linkId?: string, cards?: string[]) => void
+}) {
+  const [cardsText, setCardsText] = useState((entity?.cards || []).join('\n'))
+  const cards = [...new Set(cardsText.split(/[\n,;]+/).map(normalizeCard).filter(Boolean))]
+  const invalid = cardsText.split(/[\n,;]+/).filter(s => s.trim() && !normalizeCard(s))
+  const [name, setName] = useState(entity?.name || '')
+  const [sectorId, setSectorId] = useState(entity?.sectorId || '')
+  const [groupId, setGroupId] = useState(entity?.groupId || initialGroupId || '')
+  const label = type === 'churches' ? 'chiesa' : type === 'categories' ? 'voce contabile' : 'settore'
+  return <div className="modal-backdrop" onMouseDown={e => e.target === e.currentTarget && onClose()}>
+    <div className="modal small-modal">
+      <div className="modal-header"><div><span>{entity ? 'MODIFICA' : 'NUOVO ELEMENTO'}</span><h2>{entity ? `Modifica ${label}` : `Aggiungi ${label}`}</h2></div><button onClick={onClose}><Icon name="close"/></button></div>
+      <div className="modal-body">
+        <label className="field"><span>Nome</span><input autoFocus value={name} onChange={e => setName(e.target.value)} placeholder={`Nome ${label}`}/></label>
+        {type === 'churches' && <label className="field"><span>Settore</span><select value={sectorId} onChange={e => setSectorId(e.target.value)}><option value="">Nessun settore</option>{sectors.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}</select></label>}
+        {type === 'churches' && <label className="field"><span>Carte associate</span>
+          <textarea rows={3} value={cardsText} onChange={e => setCardsText(e.target.value)} placeholder="Es. 6375530004937876 (una per riga)"/>
+          <small className={cn('field-hint', invalid.length > 0 && 'error')}>{invalid.length
+            ? `Numero non valido: ${invalid[0].trim()}`
+            : 'I movimenti con “carta n. …” senza chiesa riceveranno questa chiesa.'}</small>
+        </label>}
+        {type === 'categories' && <label className="field"><span>Gruppo</span><select value={groupId} onChange={e => setGroupId(e.target.value)}><option value="">Senza gruppo</option>{groups.map(g => <option key={g.id} value={g.id}>{g.name} ({groupKindLabel[g.kind]})</option>)}</select></label>}
+      </div>
+      <div className="modal-footer"><button className="secondary" onClick={onClose}>Annulla</button><button className="primary" disabled={!name.trim() || invalid.length > 0} onClick={() => onSave(name, type === 'categories' ? groupId : sectorId, cards)}>Salva</button></div>
+    </div>
+  </div>
+}
+
+/**
+ * Chooses which POS transactions make up a SumUp credit, plus manual adjustment lines.
+ * The bank amount is shown read-only: only the POS side can change.
+ */
+function PosAdjustModal({ movement, data, lookup, onClose, onSave }: {
+  movement: Movement; data: DataState; lookup: Lookup
+  onClose: () => void; onSave: (txIds: string[], adjustments: PosAdjustment[]) => void
+}) {
+  const [selected, setSelected] = useState<Set<string>>(() => new Set(movement.posTxIds || []))
+  const [adjustments, setAdjustments] = useState<Array<PosAdjustment & { text: string }>>(() =>
+    (movement.posAdjustments || []).map(a => ({ ...a, text: String(a.amount).replace('.', ',') })))
+  const firstLinked = (movement.posTxIds || []).map(id => lookup.txById.get(id)?.payDate).find(Boolean)
+  const center = payoutDate(movement) || firstLinked || bankDateISO(movement.date)
+  const [range, setRange] = useState(3)
+  const centerRef = useRef<HTMLElement>(null)
+  // Open on this credit's payout day rather than on the oldest day shown.
+  useEffect(() => { centerRef.current?.scrollIntoView({ block: 'start' }) }, [])
+  const days = center ? Array.from({ length: range * 2 + 1 }, (_, i) => addDays(center, i - range)) : []
+  const visible = data.posTransactions.filter(tx => days.includes(tx.payDate) || selected.has(tx.id))
+  const byDay = new Map<string, PosTransaction[]>()
+  for (const tx of visible) byDay.set(tx.payDate, [...(byDay.get(tx.payDate) || []), tx])
+  const dayList = [...byDay.keys()].sort()
+  const owners = new Map(data.movements.map(m => [m.id, m]))
+  const takenBy = (tx: PosTransaction) => tx.movementId && tx.movementId !== movement.id ? owners.get(tx.movementId) : undefined
+
+  const selectedTotal = round2(data.posTransactions.filter(tx => selected.has(tx.id)).reduce((s, tx) => s + tx.net, 0))
+  const adjustmentTotal = round2(adjustments.reduce((s, a) => s + parseSignedAmount(a.text), 0))
+  const difference = round2(movement.amount - selectedTotal - adjustmentTotal)
+  const toggle = (ids: string[], on: boolean) => setSelected(prev => {
+    const next = new Set(prev)
+    for (const id of ids) if (on) next.add(id); else next.delete(id)
+    return next
+  })
+  const updateAdjustment = (id: string, patch: Partial<PosAdjustment & { text: string }>) =>
+    setAdjustments(list => list.map(a => a.id === id ? { ...a, ...patch } : a))
+  const save = () => onSave(
+    [...selected],
+    adjustments.map(({ text, ...a }) => ({ ...a, amount: parseSignedAmount(text) })).filter(a => a.amount !== 0),
+  )
+
+  return <div className="modal-backdrop" onMouseDown={e => e.target === e.currentTarget && onClose()}>
+    <div className="modal pos-modal">
+      <div className="modal-header"><div><span>RIPARTIZIONE POS</span><h2>Aggiusta POS</h2>
+        <p>{movement.date} · {movement.description}{payoutDate(movement) && ` · pagamento del ${formatISO(payoutDate(movement))}`}</p></div>
+        <button onClick={onClose}><Icon name="close"/></button></div>
+      <div className="modal-body pos-modal-body">
+        <p className="pos-note">L'importo dell'estratto non si modifica: scegli quali transazioni del file POS compongono questo accredito e, se serve, aggiungi una rettifica.</p>
+        {!data.posTransactions.length && <div className="error-box">Nessun file POS importato. Importa il file con il foglio “Transazioni”.</div>}
+        {dayList.map(day => {
+          const txs = byDay.get(day) || []
+          const available = txs.filter(tx => !takenBy(tx))
+          const allOn = available.length > 0 && available.every(tx => selected.has(tx.id))
+          const daySum = round2(txs.reduce((s, tx) => s + tx.net, 0))
+          return <section className="pos-day" key={day} ref={day === center ? centerRef : undefined}>
+            <label className="pos-day-head">
+              <input type="checkbox" checked={allOn} disabled={!available.length} onChange={e => toggle(available.map(tx => tx.id), e.target.checked)}/>
+              <strong>Pagamento del {formatISO(day)}{day === center && ' · pagamento di questo accredito'}</strong>
+              <span>{txs.length} transazioni · {euro.format(daySum)}</span>
+            </label>
+            {txs.map(tx => {
+              const other = takenBy(tx)
+              return <label key={tx.id} className={cn('pos-tx', !!other && 'taken')}>
+                <input type="checkbox" checked={selected.has(tx.id)} disabled={!!other} onChange={e => toggle([tx.id], e.target.checked)}/>
+                <span className="pos-tx-name">{tx.comune || 'Senza comune'}<small>{formatISO(tx.date)} · {tx.id}{tx.description && ` · ${tx.description}`}{other && ` · già nell'accredito del ${other.date} (${euro.format(other.amount)})`}</small></span>
+                <span className="pos-amount">{euro.format(tx.net)}</span>
+              </label>
+            })}
+          </section>
+        })}
+        {center && <button type="button" className="link-button" onClick={() => setRange(r => r + 3)}>Mostra altri giorni (±{range + 3})</button>}
+
+        <section className="pos-day">
+          <div className="pos-day-head"><strong>Rettifiche</strong><span>Per differenze che non vengono da transazioni (es. storno). Importo negativo per togliere.</span></div>
+          {adjustments.map(a => <div className="pos-adjustment" key={a.id}>
+            <select className={cn('row-select', !a.churchId && 'empty')} value={a.churchId} onChange={e => updateAdjustment(a.id, { churchId: e.target.value })}>
+              <option value="">Seleziona chiesa</option>{data.churches.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
+            </select>
+            <input className="pos-input amount-input" value={a.text} onChange={e => updateAdjustment(a.id, { text: e.target.value })} placeholder="0,00" inputMode="decimal"/>
+            <input className="pos-input" value={a.note} onChange={e => updateAdjustment(a.id, { note: e.target.value })} placeholder="Nota"/>
+            <button type="button" title="Togli rettifica" className="icon-button danger" onClick={() => setAdjustments(list => list.filter(x => x.id !== a.id))}><Icon name="trash" size={16}/></button>
+          </div>)}
+          <button type="button" className="link-button" onClick={() => setAdjustments(list => [...list, {
+            id: uid(), churchId: '', amount: 0, note: '', text: difference ? String(difference).replace('.', ',') : '',
+          }])}><Icon name="plus" size={14}/> Aggiungi rettifica{difference !== 0 && ` (${euro.format(difference)})`}</button>
+        </section>
+      </div>
+      <div className="pos-summary">
+        <span>Accredito estratto <b>{euro.format(movement.amount)}</b></span>
+        <span>Transazioni <b>{euro.format(selectedTotal)}</b></span>
+        <span>Rettifiche <b>{euro.format(adjustmentTotal)}</b></span>
+        <span className={difference === 0 ? 'ok' : 'warn'}>Differenza <b>{euro.format(difference)}</b></span>
+      </div>
+      <div className="modal-footer">
+        {(movement.posTxIds?.length || movement.posAdjustments?.length) ? <button className="secondary danger-text" onClick={() => onSave([], [])}>Annulla abbinamento</button> : null}
+        <span className="spacer"/>
+        <button className="secondary" onClick={onClose}>Annulla</button>
+        <button className="primary" onClick={save}>Salva</button>
+      </div>
+    </div>
+  </div>
+}
+
+/** Like parseAmount but keeps a leading minus (adjustments can remove money). */
+function parseSignedAmount(text: string) {
+  const negative = /^\s*[-−]/.test(text)
+  const value = round2(Math.abs(parseAmount(text.replace(/[-−]/g, ''))))
+  return negative ? -value : value
+}
+
+/** Date cell → "YYYY-MM-DD": Excel serial numbers, "2026-10-20", or Italian "20/10/2026". */
+function cellDateISO(raw: unknown, text: unknown) {
+  if (typeof raw === 'number') {
+    const d = XLSX.SSF.parse_date_code(raw)
+    if (d) return `${d.y}-${String(d.m).padStart(2, '0')}-${String(d.d).padStart(2, '0')}`
+  }
+  const s = String(text ?? raw ?? '').trim()
+  const iso = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/)
+  if (iso) return `${iso[1]}-${iso[2].padStart(2, '0')}-${iso[3].padStart(2, '0')}`
+  const it = s.match(/^(\d{1,2})[/.-](\d{1,2})[/.-](\d{4})/)
+  return it ? `${it[3]}-${it[2].padStart(2, '0')}-${it[1].padStart(2, '0')}` : ''
+}
+
+/** Reads the "Transazioni" sheet of the POS workbook, or returns null when the file is not a POS export. */
+function readPosWorkbook(workbook: XLSX.WorkBook): PosTransaction[] | null {
+  const name = workbook.SheetNames.find(n => n.trim().toUpperCase() === 'TRANSAZIONI')
+  if (!name) return null
+  const sheet = workbook.Sheets[name]
+  const raw = XLSX.utils.sheet_to_json<unknown[]>(sheet, { header: 1, defval: '', raw: true })
+  const text = XLSX.utils.sheet_to_json<unknown[]>(sheet, { header: 1, defval: '', raw: false })
+  const headerIndex = text.findIndex(row => row.some(c => String(c).trim().toUpperCase() === 'ID TRANSAZIONE'))
+  if (headerIndex < 0) return null
+  const headers = text[headerIndex].map(c => String(c).trim().toUpperCase())
+  const col = (...names: string[]) => headers.findIndex(h => names.includes(h))
+  const c = {
+    id: col('ID TRANSAZIONE'), date: col('DATA'), payDate: col('DATA DI PAGAMENTO'), comune: col('COMUNE'),
+    description: col('DESCRIZIONE'), gross: col('IMPORTO TOTALE'), fee: col('COMISSIONI', 'COMMISSIONI', 'COMMISSIONE'), net: col('VERSAMENTO'),
+  }
+  if (c.payDate < 0 || c.net < 0 || c.comune < 0) throw new Error('Nel foglio “Transazioni” mancano le colonne DATA DI PAGAMENTO, VERSAMENTO o COMUNE.')
+  const amount = (i: number, row: number) => i < 0 ? 0 : round2(parseAmount(typeof raw[row]?.[i] === 'number' ? raw[row][i] : text[row][i]))
+  const out: PosTransaction[] = []
+  for (let r = headerIndex + 1; r < text.length; r++) {
+    const id = String(text[r][c.id] ?? '').trim()
+    const payDate = cellDateISO(raw[r]?.[c.payDate], text[r][c.payDate])
+    if (!id || !payDate) continue
+    out.push({
+      id, payDate, date: c.date >= 0 ? cellDateISO(raw[r]?.[c.date], text[r][c.date]) : '',
+      comune: String(text[r][c.comune] ?? '').trim(), description: c.description >= 0 ? String(text[r][c.description] ?? '').trim() : '',
+      gross: amount(c.gross, r), fee: amount(c.fee, r), net: amount(c.net, r),
+    })
+  }
+  if (!out.length) throw new Error('Nessuna transazione valida nel foglio “Transazioni”.')
+  return out
+}
+
+function ImportModal({ onClose, onImport, onImportPos }: {
+  onClose: () => void; onImport: (m: Movement[], r: ImportRecord) => void; onImportPos: (tx: PosTransaction[]) => void
+}) {
+  const input = useRef<HTMLInputElement>(null)
+  const [file, setFile] = useState<File | null>(null)
+  const [error, setError] = useState('')
+  const [dragging, setDragging] = useState(false)
+  const [loading, setLoading] = useState(false)
+  const choose = (files: FileList | null) => {
+    const next = files?.[0]
+    if (!next) return
+    if (!next.name.match(/\.(xlsx|xls|csv)$/i)) { setError('Seleziona un file Excel o CSV.'); return }
+    setError(''); setFile(next)
+  }
+  const parse = async () => {
+    if (!file) return
+    setLoading(true)
+    try {
+      const workbook = XLSX.read(await file.arrayBuffer(), { type: 'array', cellDates: false })
+      const pos = readPosWorkbook(workbook)
+      if (pos) { onImportPos(pos); return }
+      const sheet = workbook.Sheets[workbook.SheetNames[0]]
+      const rows = XLSX.utils.sheet_to_json<unknown[]>(sheet, { header: 1, defval: '', raw: false })
+      const headerIndex = rows.findIndex(row => row.some(cell => String(cell).trim() === 'Data Contabile'))
+      if (headerIndex < 0) throw new Error('Intestazione “Data Contabile” non trovata.')
+      const headers = rows[headerIndex].map(String)
+      const col = (name: string) => headers.indexOf(name)
+      const detailCols = ['Descrizioni Aggiuntive', 'Descrizioni Aggiuntive - Seconda parte', 'Motivo Pagamento'].map(col)
+      const importId = uid()
+      const movements = rows.slice(headerIndex + 1).flatMap((row, index) => {
+        const debit = parseAmount(row[col('Dare')])
+        const credit = parseAmount(row[col('Avere')])
+        const amount = debit || credit
+        const date = String(row[col('Data Contabile')] || '').trim()
+        if (!date || !amount) return []
+        const description = String(row[col('Descrizione Causale ABI/SWIFT')] || row[col('Descrizione Movimento')] || 'Movimento bancario').trim()
+        const detail = detailCols.map(i => i >= 0 ? String(row[i] || '') : '').join(' ').replace(/\s+/g, ' ').trim()
+        return [{
+          id: `${importId}-${index}`, date, valueDate: String(row[col('Data Valuta')] || date), amount,
+          direction: debit ? 'out' as const : 'in' as const, description, detail,
+          churchId: '', categoryId: '', importId,
+        }]
+      })
+      if (!movements.length) throw new Error('Nessun movimento valido trovato nel file.')
+      const month = getMonthLabel(movements[0].date)
+      onImport(movements, { id: importId, name: file.name, month, count: movements.length, createdAt: 'Adesso' })
+    } catch (e) { setError(e instanceof Error ? e.message : 'Impossibile leggere il file.'); setLoading(false) }
+  }
+  const drop = (e: DragEvent) => { e.preventDefault(); setDragging(false); choose(e.dataTransfer.files) }
+  return <div className="modal-backdrop" onMouseDown={e => e.target === e.currentTarget && onClose()}>
+    <div className="modal">
+      <div className="modal-header"><div><span>NUOVO PERIODO</span><h2>Importa estratto conto o POS</h2><p>Carica il file mensile della banca oppure il file delle transazioni POS.</p></div><button onClick={onClose}><Icon name="close"/></button></div>
+      <div className="modal-body">
+        <div className={cn('dropzone', dragging && 'dragging', !!file && 'has-file')} onDragOver={e => { e.preventDefault(); setDragging(true) }} onDragLeave={() => setDragging(false)} onDrop={drop} onClick={() => input.current?.click()}>
+          <input ref={input} type="file" accept=".xlsx,.xls,.csv" hidden onChange={(e: ChangeEvent<HTMLInputElement>) => choose(e.target.files)}/>
+          {file ? <><div className="upload-icon success"><Icon name="file" size={25}/></div><strong>{file.name}</strong><span>{(file.size / 1024).toFixed(0)} KB · Pronto per l’importazione</span><small>Clicca per sostituire il file</small></>
+            : <><div className="upload-icon"><Icon name="upload" size={25}/></div><strong>Trascina qui il tuo estratto</strong><span>oppure clicca per selezionare un file</span><small>Formati supportati: XLSX, XLS e CSV</small></>}
+        </div>
+        <div className="info-box"><Icon name="check" size={17}/><div><strong>Formato riconosciuto automaticamente</strong><span>Estratto conto: colonne Data Contabile, Dare, Avere e descrizioni. File POS: foglio “Transazioni”, usato per ripartire gli accrediti SumUp per chiesa.</span></div></div>
+        {error && <div className="error-box">{error}</div>}
+      </div>
+      <div className="modal-footer"><button className="secondary" onClick={onClose}>Annulla</button><button className="primary" disabled={!file || loading} onClick={parse}>{loading ? 'Lettura in corso…' : 'Importa movimenti'}<Icon name="chevron" size={16}/></button></div>
+    </div>
+  </div>
+}
+
+/**
+ * Reads amounts written either way: "1.768,77" (Italian), "1,768.77" (the bank's export), "49.02", "49,02".
+ * With both separators the last one is the decimal point; a lone "." is a thousands separator only as in "1.234.567".
+ */
+function parseAmount(value: unknown) {
+  if (typeof value === 'number') return value
+  const clean = String(value || '').replace(/[€\s*]/g, '')
+  if (!clean || !/\d/.test(clean)) return 0
+  const lastDot = clean.lastIndexOf('.')
+  const lastComma = clean.lastIndexOf(',')
+  let normalized: string
+  if (lastDot >= 0 && lastComma >= 0) {
+    normalized = lastDot > lastComma ? clean.replace(/,/g, '') : clean.replace(/\./g, '').replace(',', '.')
+  } else if (lastComma >= 0) {
+    normalized = clean.replace(',', '.')
+  } else {
+    normalized = /^-?\d{1,3}(\.\d{3}){2,}$/.test(clean) ? clean.replace(/\./g, '') : clean
+  }
+  const result = Number(normalized)
+  return Number.isFinite(result) ? result : 0
+}
+
+/** A category fits a movement when its group's kind matches the direction (or is "both"). Ungrouped categories always fit. */
+function isCategoryEligible(category: Entity, groups: Group[], direction: Movement['direction']) {
+  const group = groups.find(g => g.id === category.groupId)
+  return !group || group.kind === 'both' || group.kind === direction
+}
+
+/** Complete = a fitting voce and a church; a POS split needs every part with a church and no difference left. */
+function isMovementComplete(movement: Movement, data: Lookup, restrictCategories: boolean) {
+  if (!movement.categoryId) return false
+  if (isSplit(movement)) {
+    const { parts, difference } = posSplit(movement, data.txById, data.churches)
+    if (difference !== 0 || parts.some(p => !p.churchId)) return false
+  } else if (!movement.churchId) return false
+  const category = data.categories.find(item => item.id === movement.categoryId)
+  if (!category) return false
+  return !restrictCategories || isCategoryEligible(category, data.groups, movement.direction)
+}
+
+/** Every church a movement counts for: its own church, or the churches of its POS split. */
+function movementChurchIds(movement: Movement, data: Lookup) {
+  if (!isSplit(movement)) return movement.churchId ? [movement.churchId] : []
+  return [...new Set(posSplit(movement, data.txById, data.churches).parts.map(p => p.churchId).filter(Boolean))]
+}
+
+function getMonthLabel(date: string) {
+  const parts = date.split(/[./-]/).map(Number)
+  if (parts.length < 3) return 'Nuovo periodo'
+  const d = parts[0] > 31 ? new Date(parts[0], parts[1] - 1, parts[2]) : new Date(parts[2], parts[1] - 1, parts[0])
+  return new Intl.DateTimeFormat('it-IT', { month: 'long', year: 'numeric' }).format(d).replace(/^./, x => x.toUpperCase())
+}
+
+export default App

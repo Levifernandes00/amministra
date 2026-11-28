@@ -1,0 +1,10 @@
+{
+  "description": "Upload monthly bank statements, categorize each transaction by church and expense type, assign church sectors, and manage categories and church records.",
+  "robots": {
+    "index": false
+  },
+  "accessibility": {
+    "addBypassLinks": false,
+    "ignoreReducedMotion": false
+  }
+}
