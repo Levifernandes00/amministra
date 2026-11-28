@@ -420,15 +420,22 @@ function App() {
     setCardSuggestion(null)
   }
 
-  const filtered = useMemo(() => data.movements.filter(m => {
+  // Months that have movements ("YYYY-MM"), most recent first; the page shows one month or all.
+  const months = useMemo(() => [...new Set(data.movements.map(m => bankDateISO(m.date).slice(0, 7)).filter(Boolean))].sort().reverse(), [data.movements])
+  const [periodChoice, setPeriodChoice] = useState<string>('')
+  const period = periodChoice === 'all' || months.includes(periodChoice) ? periodChoice : months[0] || 'all'
+  const periodMovements = useMemo(() => period === 'all' ? data.movements
+    : data.movements.filter(m => bankDateISO(m.date).startsWith(period)), [data.movements, period])
+
+  const filtered = useMemo(() => periodMovements.filter(m => {
     const text = `${m.description} ${m.detail}`.toLowerCase()
     const categorized = isMovementComplete(m, lookup, restrictCategories)
     return text.includes(search.toLowerCase())
       && (direction === 'all' || m.direction === direction)
       && (status === 'all' || (status === 'done' ? categorized : !categorized))
-  }), [data.movements, lookup, direction, restrictCategories, search, status])
+  }), [periodMovements, lookup, direction, restrictCategories, search, status])
 
-  const done = data.movements.filter(m => isMovementComplete(m, lookup, restrictCategories)).length
+  const done = periodMovements.filter(m => isMovementComplete(m, lookup, restrictCategories)).length
 
   const importPos = (incoming: PosTransaction[]) => {
     const merged = mergePosTransactions(data.posTransactions, incoming)
@@ -484,8 +491,16 @@ function App() {
       updateMovement(movement.id, { posAdjustments: (movement.posAdjustments || []).map(a => a.id === id ? { ...a, churchId } : a) })
     }
   }
-  const incoming = data.movements.filter(m => m.direction === 'in').reduce((s, m) => s + m.amount, 0)
-  const outgoing = data.movements.filter(m => m.direction === 'out').reduce((s, m) => s + m.amount, 0)
+  const incoming = periodMovements.filter(m => m.direction === 'in').reduce((s, m) => s + m.amount, 0)
+  const outgoing = periodMovements.filter(m => m.direction === 'out').reduce((s, m) => s + m.amount, 0)
+  const monthLabel = (ym: string) => ym === 'all' ? 'Tutti i mesi' : monthName(Number(ym.slice(0, 4)), Number(ym.slice(5, 7)))
+  /** Arrows move between months that have movements ("next" = more recent). */
+  const stepPeriod = (delta: 1 | -1) => {
+    const at = months.indexOf(period)
+    if (at < 0) return
+    const next = months[at - delta]
+    if (next) setPeriodChoice(next)
+  }
 
   const saveEntity = (name: string, linkId?: string, cards: string[] = []) => {
     if (!editing || !name.trim()) return
@@ -586,7 +601,17 @@ function App() {
     <main>
       <header className="topbar">
         <div className="mobile-brand"><div className="brand-mark"><Icon name="grid" size={16}/></div>Amministra</div>
-        <div className="period"><span>Periodo corrente</span><strong>Ottobre 2026</strong></div>
+        {page === 'movements' && <div className="period">
+          <span>Periodo</span>
+          <div className="period-picker">
+            <button type="button" title="Mese precedente" disabled={period === 'all' || months.indexOf(period) >= months.length - 1} onClick={() => stepPeriod(-1)}><Icon name="chevron" size={15}/></button>
+            <select value={period} onChange={e => setPeriodChoice(e.target.value)} aria-label="Periodo">
+              {months.map(ym => <option key={ym} value={ym}>{monthLabel(ym)}</option>)}
+              <option value="all">Tutti i mesi</option>
+            </select>
+            <button type="button" title="Mese successivo" disabled={period === 'all' || months.indexOf(period) <= 0} onClick={() => stepPeriod(1)}><Icon name="chevron" size={15}/></button>
+          </div>
+        </div>}
         <button className={cn('drive-top', drive.status)} title={driveStatusTitle(drive.status, drive.connected)} onClick={() => setDriveOpen(true)}><Icon name="cloud" size={17}/></button>
         <button className="primary" onClick={() => setImportOpen(true)}><Icon name="upload" size={17}/> Importa estratto</button>
       </header>
@@ -595,15 +620,15 @@ function App() {
         <section className="page-heading">
           <div><p className="eyebrow">RICONCILIAZIONE MENSILE</p><h1>Movimenti bancari</h1><p>Assegna una chiesa e una voce contabile a ogni movimento.</p></div>
           <div className="progress-card">
-            <div><strong>{done} di {data.movements.length}</strong><span>categorizzati</span></div>
-            <div className="progress-track"><i style={{ width: `${data.movements.length ? done / data.movements.length * 100 : 0}%` }}/></div>
+            <div><strong>{done} di {periodMovements.length}</strong><span>categorizzati</span></div>
+            <div className="progress-track"><i style={{ width: `${periodMovements.length ? done / periodMovements.length * 100 : 0}%` }}/></div>
           </div>
         </section>
 
         <section className="stats">
-          <Stat label="Movimenti" value={String(data.movements.length)} note={`${data.movements.length - done} da completare`} tone="neutral"/>
-          <Stat label="Entrate" value={euro.format(incoming)} note={`${data.movements.filter(m => m.direction === 'in').length} operazioni`} tone="green"/>
-          <Stat label="Uscite" value={euro.format(outgoing)} note={`${data.movements.filter(m => m.direction === 'out').length} operazioni`} tone="red"/>
+          <Stat label="Movimenti" value={String(periodMovements.length)} note={`${periodMovements.length - done} da completare`} tone="neutral"/>
+          <Stat label="Entrate" value={euro.format(incoming)} note={`${periodMovements.filter(m => m.direction === 'in').length} operazioni`} tone="green"/>
+          <Stat label="Uscite" value={euro.format(outgoing)} note={`${periodMovements.filter(m => m.direction === 'out').length} operazioni`} tone="red"/>
           <Stat label="Saldo periodo" value={euro.format(incoming - outgoing)} note="Entrate meno uscite" tone="blue"/>
         </section>
 
@@ -623,7 +648,8 @@ function App() {
             </div>
           </div>
           <div className="table-wrap">
-            <table>
+            <table className="movements-table">
+              <colgroup><col className="col-date"/><col/><col className="col-amount"/><col className="col-church"/><col className="col-voce"/><col className="col-status"/></colgroup>
               <thead><tr><th>Data</th><th>Descrizione</th><th>Importo</th><th>Chiesa</th><th>Voce contabile</th><th>Stato</th></tr></thead>
               <tbody>{filtered.map(m => {
                 const complete = isMovementComplete(m, lookup, restrictCategories)
@@ -766,6 +792,8 @@ function App() {
         imports: [{ ...record, count: added.length }, ...d.imports.filter(i => i.id !== 'demo')],
         posTransactions: pos.transactions,
       }))
+      const importedMonth = bankDateISO(added[0].date).slice(0, 7)
+      if (importedMonth) setPeriodChoice(importedMonth)
       notify([
         `${added.length} movimenti importati`,
         skipped && `${skipped} doppioni ignorati`,

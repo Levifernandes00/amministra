@@ -1,5 +1,10 @@
 {
+  "title": "Amministra",
   "description": "Upload monthly bank statements, categorize each transaction by church and expense type, assign church sectors, and manage categories and church records.",
+  "language": "it",
+  "icons": {
+    "icon": "/favicon.svg"
+  },
   "robots": {
     "index": false
   },
