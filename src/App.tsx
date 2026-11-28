@@ -382,6 +382,8 @@ function App() {
 
   const drive = useDriveSync({ data, applyRemote, dirtyRef, normalize: migrate, notify })
   const [driveOpen, setDriveOpen] = useState(false)
+  // Back from Google's sign-in page: reopen the Drive window at "create / open file".
+  useEffect(() => { if (drive.afterLogin) setDriveOpen(true) }, [drive.afterLogin])
 
   const updateMovement = (id: string, patch: Partial<Movement>) =>
     setData(d => ({ ...d, movements: d.movements.map(m => m.id === id ? { ...m, ...patch } : m) }))
@@ -779,7 +781,7 @@ function App() {
         onClose={() => setAdjusting(null)} onSave={(txIds, adjustments) => savePosAdjust(movement.id, txIds, adjustments)}/>
     })()}
     {editing && <EntityModal type={editing.type} entity={editing.entity} initialGroupId={editing.groupId} sectors={data.sectors} groups={data.groups} onClose={() => setEditing(null)} onSave={saveEntity}/>}
-    {driveOpen && <DriveModal drive={drive} onClose={() => setDriveOpen(false)}/>}
+    {driveOpen && <DriveModal drive={drive} onClose={() => { setDriveOpen(false); drive.clearAfterLogin() }}/>}
     {openingOpen && <OpeningModal data={data} onClose={() => setOpeningOpen(false)} onSave={(openingDate, amounts) => {
       setData(d => ({ ...d, openingDate, sectors: d.sectors.map(s => ({ ...s, openingBalance: amounts[s.id] || 0 })) }))
       setOpeningOpen(false)
@@ -932,7 +934,7 @@ function driveStatusText(status: DriveStatus, connected: boolean, lastSync: Date
 type DriveSync = ReturnType<typeof useDriveSync<DataState>>
 
 function DriveModal({ drive, onClose }: { drive: DriveSync; onClose: () => void }) {
-  const [step, setStep] = useState<'main' | 'choose'>('main')
+  const [step, setStep] = useState<'main' | 'choose'>(drive.afterLogin ? 'choose' : 'main')
   const [busy, setBusy] = useState(false)
   const run = async (action: () => Promise<unknown>) => { setBusy(true); try { await action() } finally { setBusy(false) } }
   const openShared = () => run(async () => {
@@ -953,6 +955,9 @@ function DriveModal({ drive, onClose }: { drive: DriveSync; onClose: () => void 
           </dl>
           {drive.error && <div className="error-box">{drive.error}</div>}
           <p className="pos-note">Le modifiche si salvano da sole dopo pochi secondi e quelle degli altri arrivano ogni 20 secondi. Se due persone lavorano insieme le modifiche si uniscono; lo storico registra chi ha fatto cosa.</p>
+          <p className="pos-note">{drive.mode === 'server'
+            ? 'Accesso salvato in modo sicuro: si rinnova da solo, non serve riconnettersi.'
+            : drive.mode === 'browser' ? "Qui l'accesso dura un'ora: quando scade basta un clic nell'app. Sul sito pubblicato su Vercel si rinnova da solo." : ''}</p>
           <div className="drive-actions">
             {drive.status === 'reconnect' && <button className="primary" disabled={busy} onClick={() => run(drive.reconnect)}>Rinnova accesso</button>}
             <button className="secondary" disabled={busy} onClick={() => run(drive.syncNow)}>Sincronizza ora</button>
@@ -960,7 +965,7 @@ function DriveModal({ drive, onClose }: { drive: DriveSync; onClose: () => void 
             <button className="secondary danger-text" disabled={busy} onClick={() => { if (window.confirm('Scollegare Google Drive da questo browser? I dati restano qui e sul file Drive.')) { drive.disconnect(); onClose() } }}>Scollega</button>
           </div>
         </> : step === 'main' ? <>
-          <p className="pos-note">Accedi con il tuo account Google. L'app potrà vedere solo il proprio file di dati, non il resto del tuo Drive.</p>
+          <p className="pos-note">Accedi con il tuo account Google. L'app potrà vedere solo il proprio file di dati, non il resto del tuo Drive.{drive.mode === 'server' && ' Si accede una volta sola: poi l\'accesso si rinnova da solo.'}</p>
           {drive.error && <div className="error-box">{drive.error}</div>}
           <div className="drive-actions"><button className="primary" disabled={busy} onClick={() => run(async () => { if (await drive.signIn()) setStep('choose') })}>Accedi con Google</button></div>
         </> : <>

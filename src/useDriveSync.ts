@@ -40,7 +40,10 @@ export function useDriveSync<D extends HistoryDoc>(params: {
 }) {
   const { data, applyRemote, dirtyRef, normalize, notify } = params
   const [state, setState] = useState<SyncState<D> | null>(() => loadState<D>())
-  const [status, setStatus] = useState<DriveStatus>(() => loadState() ? (driveConfig.fake ? 'saved' : 'reconnect') : 'off')
+  const [status, setStatus] = useState<DriveStatus>(() =>
+    !loadState() ? 'off' : driveConfig.fake ? 'saved' : driveConfigured ? 'connecting' : 'reconnect')
+  const [mode, setMode] = useState<'server' | 'browser' | 'fake' | null>(driveConfig.fake ? 'fake' : null)
+  const [afterLogin, setAfterLogin] = useState(false)
   const [error, setError] = useState('')
   const [lastSync, setLastSync] = useState<Date | null>(null)
   const [user, setUser] = useState(() => localStorage.getItem(USER_KEY) || '')
@@ -68,6 +71,7 @@ export function useDriveSync<D extends HistoryDoc>(params: {
     if (driveConfig.fake) return true
     const drive = await import('./drive')
     if (drive.hasToken()) return true
+    if (await drive.silentRenew()) return true // server mode: no click needed
     if (!interactive) return false
     await drive.signIn()
     return true
@@ -124,19 +128,53 @@ export function useDriveSync<D extends HistoryDoc>(params: {
     return () => { window.clearInterval(t); document.removeEventListener('visibilitychange', onFocus); window.removeEventListener('focus', onFocus) }
   }, [state, runSync])
 
-  // Access lasts ~1 hour (Google's rule). Renew it a few minutes early; if the browser blocks that,
-  // the next click anywhere in the app renews it (a click lets Google open its small window).
+  // Access lasts ~1 hour (Google's rule). Server mode (Vercel): renewed silently a few minutes early, no clicks.
+  // Browser mode: renewal needs Google's small window, which the browser only allows after a click (see below).
   useEffect(() => {
-    if (!state || driveConfig.fake) return
+    if (!state || !mode || mode === 'fake') return
     let cancelled = false
     const t = window.setInterval(async () => {
       const drive = await import('./drive')
-      if (drive.hasToken() && drive.tokenValidFor() < 5 * 60_000) {
+      if (drive.tokenValidFor() >= 5 * 60_000) return
+      if (mode === 'server') {
+        if (!(await drive.silentRenew()) && !drive.hasToken() && !cancelled) setStatus('reconnect')
+      } else if (drive.hasToken()) {
         try { await drive.signIn() } catch { if (!cancelled) setStatus('reconnect') }
       }
     }, 60_000)
     return () => { cancelled = true; window.clearInterval(t) }
-  }, [state])
+  }, [state, mode])
+
+  // Start: learn the access mode, come back from Google's sign-in page, and sync right away.
+  useEffect(() => {
+    if (driveConfig.fake || !driveConfigured) return
+    let cancelled = false
+    ;(async () => {
+      const drive = await import('./drive')
+      const found = await drive.authMode()
+      if (cancelled) return
+      setMode(found)
+      const params = new URLSearchParams(window.location.search)
+      const result = params.get('drive')
+      if (result) {
+        params.delete('drive')
+        const query = params.toString()
+        window.history.replaceState(null, '', `${window.location.pathname}${query ? `?${query}` : ''}${window.location.hash}`)
+      }
+      if (result === 'error') setError('Accesso a Google non riuscito. Riprova.')
+      if (result === 'connected' && drive.hasToken()) {
+        const profile = drive.signedInProfile()
+        const name = profile?.name || await (await getApi()).user()
+        setUser(name)
+        userRef.current = name
+        localStorage.setItem(USER_KEY, name)
+        setAfterLogin(true)
+      }
+      if (stateRef.current) runSync()
+    })()
+    return () => { cancelled = true }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
 
   const reconnect = useCallback(async () => {
     try {
@@ -150,11 +188,11 @@ export function useDriveSync<D extends HistoryDoc>(params: {
   }, [ensureAccess, runSync])
 
   useEffect(() => {
-    if (status !== 'reconnect' || !state || driveConfig.fake) return
+    if (status !== 'reconnect' || !state || mode !== 'browser') return
     const onClick = () => { reconnect() }
     document.addEventListener('click', onClick, { once: true, capture: true })
     return () => document.removeEventListener('click', onClick, { capture: true })
-  }, [status, state, reconnect])
+  }, [status, state, reconnect, mode])
 
   /** Signs in and learns the person's name (used in the history). */
   const signIn = useCallback(async () => {
@@ -220,13 +258,13 @@ export function useDriveSync<D extends HistoryDoc>(params: {
     remember(null)
     setStatus('off')
     setLastSync(null)
-    if (!driveConfig.fake) (await import('./drive')).signOut()
+    if (!driveConfig.fake) await (await import('./drive')).signOut()
   }, [remember])
 
   const history: HistoryEntry[] = state?.base.history || []
   return {
     configured: driveConfigured, connected: Boolean(state), fileId: state?.fileId || '',
-    status, error, lastSync, user, history,
+    status, error, lastSync, user, history, mode, afterLogin, clearAfterLogin: () => setAfterLogin(false),
     signIn, createFile, openFile, pickFile, disconnect, reconnect, syncNow: runSync,
   }
 }

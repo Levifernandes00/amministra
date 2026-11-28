@@ -54,8 +54,52 @@ async function getTokenClient() {
   return tokenClient
 }
 
-/** Asks Google for an access token. Must be called from a click the first time (Google opens a small window). */
+// Two ways to get access:
+// - "server" (site on Vercel, functions in /api/auth): one sign-in by page redirect, then the server renews
+//   access silently with a long-lived token kept in an encrypted cookie — no clicks, no popups.
+// - "browser" (no server, e.g. the local dev server): Google's popup; access lasts 1 hour.
+export type AuthMode = 'server' | 'browser'
+let modePromise: Promise<AuthMode> | null = null
+let serverProfile: { name: string; email: string } | null = null
+
+/** Asks the server for a fresh access token. Returns false when not signed in there. */
+async function fetchServerToken(): Promise<boolean> {
+  const res = await fetch('/api/auth/token', { credentials: 'same-origin', cache: 'no-store' })
+  if (!(res.headers.get('content-type') || '').includes('application/json')) throw new Error('no-server')
+  if (res.status === 401) { token = null; return false }
+  const j = await res.json()
+  if (!res.ok || !j.access_token) throw new Error('Rinnovo dell\'accesso non riuscito. Riprovo tra poco.')
+  token = { value: j.access_token, expiresAt: Date.now() + (Number(j.expires_in) || 3600) * 1000 }
+  serverProfile = { name: j.name || j.email || '', email: j.email || '' }
+  return true
+}
+
+/** Detects once whether the /api/auth functions exist (on the dev server they don't: it answers with the page). */
+export function authMode(): Promise<AuthMode> {
+  if (!modePromise) {
+    modePromise = fetchServerToken().then(() => 'server' as const, e => e instanceof Error && e.message === 'no-server' ? 'browser' as const : 'server' as const)
+  }
+  return modePromise
+}
+
+/** Renews access without any click (server mode only). */
+export async function silentRenew(): Promise<boolean> {
+  if ((await authMode()) !== 'server') return false
+  try { return await fetchServerToken() } catch { return false }
+}
+
+export const signedInProfile = () => serverProfile
+
+/**
+ * Signs in. Server mode: goes to Google's page and comes back (only needed once).
+ * Browser mode: Google's small window; must be called from a click.
+ */
 export async function signIn(selectAccount = false) {
+  if ((await authMode()) === 'server') {
+    if (await silentRenew()) return token!.value
+    window.location.href = '/api/auth/login'
+    return new Promise<string>(() => {}) // the page is leaving
+  }
   const client = await getTokenClient()
   return new Promise<string>((resolve, reject) => {
     pending = { resolve, reject }
@@ -66,9 +110,12 @@ export async function signIn(selectAccount = false) {
 /** Access lasts about 1 hour (set by Google); considered expired 2 minutes early. */
 export const tokenValidFor = () => token ? token.expiresAt - Date.now() - 120_000 : -1
 export const hasToken = () => tokenValidFor() > 0
-export function signOut() {
-  if (token && window.google?.accounts?.oauth2) window.google.accounts.oauth2.revoke(token.value, () => {})
+export async function signOut() {
+  if ((await authMode()) === 'server') {
+    await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' }).catch(() => {})
+  } else if (token && window.google?.accounts?.oauth2) window.google.accounts.oauth2.revoke(token.value, () => {})
   token = null
+  serverProfile = null
 }
 
 async function call(url: string, init: RequestInit = {}) {
