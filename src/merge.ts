@@ -169,13 +169,24 @@ export function describeChanges(before: HistoryDoc, after: HistoryDoc, user: str
   // Settings.
   const settingNames: Record<string, string> = {
     openingDate: 'Data di apertura dei saldi', supplierFeeCategoryId: 'Voce per le commissioni', feeChurchId: 'Chiesa per le commissioni',
+    pietaPercent: 'Percentuale Opera della pietà', pietaSectorId: 'Cassa Opera della pietà',
   }
   for (const [key, name] of Object.entries(settingNames)) {
     if (!same(before[key], after[key])) {
       const raw = String(after[key] || '')
-      const value = key === 'supplierFeeCategoryId' ? voce(raw) : key === 'feeChurchId' ? churchName(raw) : raw.split('-').reverse().join('/')
+      const sectorName = (id: string) => after.sectors.find(s => s.id === id)?.name || ''
+      const value = key === 'supplierFeeCategoryId' ? voce(raw) : key === 'feeChurchId' ? churchName(raw)
+        : key === 'pietaPercent' ? `${raw}%` : key === 'pietaSectorId' ? sectorName(raw) || 'automatico' : raw.split('-').reverse().join('/')
       lines.push({ text: `${name}: ${value || 'nessuna'}` })
     }
+  }
+  if (!same(before.pietaExcludedSectorIds, after.pietaExcludedSectorIds)) {
+    const ids = (after.pietaExcludedSectorIds as string[] | null | undefined) || []
+    lines.push({ text: `Settori che non versano all'Opera della pietà: ${ids.map(id => after.sectors.find(s => s.id === id)?.name).filter(Boolean).join(', ') || 'nessuno'}` })
+  }
+  if (!same(before.pietaCategoryIds, after.pietaCategoryIds)) {
+    const ids = (after.pietaCategoryIds as string[] | undefined) || []
+    lines.push({ text: `Voci incluse nell'Opera della pietà: ${ids.map(voce).filter(Boolean).join(', ') || 'nessuna'}` })
   }
 
   return lines.map((line, i) => ({ id: `${at}-${i}-${Math.random().toString(36).slice(2, 7)}`, at, user, ...line }))

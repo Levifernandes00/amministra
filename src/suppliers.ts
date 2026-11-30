@@ -91,6 +91,29 @@ export function keywordsMatch(m: SupplierMovement, keywords: string) {
   return list.some(k => text.includes(k))
 }
 
+/** Movement fields the automatic income voci need. */
+export type IncomeMovement = { direction: 'in' | 'out'; description: string; detail: string; categoryId: string }
+
+/** Cash or cheque deposits in the statement ("Versamento contanti…", "Versamento di contante o valori assimilati", "Versamento assegni…"). */
+const isDeposit = (m: IncomeMovement) => /versament[oi]\b.*\b(contant|assegn|valori|sportello)/i.test(`${m.description} ${m.detail}`)
+const isSumUp = (m: IncomeMovement) => /sumup/i.test(`${m.description} ${m.detail}`)
+
+/**
+ * Gives a voce to income that has none: SumUp payouts → POS, cash/cheque deposits → DEPOSITI.
+ * Voci already chosen are never changed.
+ */
+export function applyIncomeVoci<M extends IncomeMovement>(movements: M[], posCategoryId: string, depositCategoryId: string) {
+  let filled = 0
+  const next = movements.map(m => {
+    if (m.direction !== 'in' || m.categoryId) return m
+    const categoryId = isSumUp(m) ? posCategoryId : isDeposit(m) ? depositCategoryId : ''
+    if (!categoryId) return m
+    filled++
+    return { ...m, categoryId }
+  })
+  return { movements: filled ? next : movements, filled }
+}
+
 /**
  * Fills church (and voce when allowed) on payments to known suppliers.
  * Every fee row ("Commissioni…") gets the fee voce and the fee church (e.g. ADM), with or without a known supplier;

@@ -6,8 +6,8 @@ import {
   PosAdjustment, PosTransaction, addDays, bankDateISO, formatISO, isPosMovement, isSplit, matchPosMovements,
   mergePosTransactions, payoutDate, posSplit, repairPosLinks, round2,
 } from './pos'
-import { UNASSIGNED, monthRange, sectorBalances } from './balances'
-import { Supplier, applySupplierRules, isFeeRow, matchSupplier, normalizeWords, presetRentSuppliers, rentKeywords } from './suppliers'
+import { PIETA_LABEL, PietaRule, PietaStatus, SectorBalance as SectorBalanceRow, UNASSIGNED, monthRange, sectorBalances } from './balances'
+import { Supplier, applyIncomeVoci, applySupplierRules, isFeeRow, matchSupplier, normalizeWords, presetRentSuppliers, rentKeywords } from './suppliers'
 
 type Entity = { id: string; name: string; sectorId?: string; groupId?: string; cards?: string[]; openingBalance?: number }
 type GroupKind = 'in' | 'out' | 'both'
@@ -45,6 +45,14 @@ type DataState = {
   feeChurchId: string // church for every "Commissioni" row (default ADM)
   commissionsAdm?: boolean // migration done: commissions moved to the fee church
   openingDate: string // YYYY-MM-DD: sector opening balances (Entity.openingBalance) are at this date
+  // "Opera della pietà, emergenze e altre": this % of each sector's income in these voci (deposits and SumUp)
+  // goes, before expenses, to the fund — a sector of its own. The excluded sectors (AMM) do not pay it.
+  pietaPercent: number
+  pietaSectorId: string // '' = automatic: the sector named "Opera della pietà"
+  pietaExcludedSectorIds: string[] | null // null = automatic: the sector named AMM or ADM
+  pietaCategoryIds: string[]
+  pietaFund?: boolean // migration done: fund sector created, base = deposits + SumUp
+  incomeVoci?: boolean // migration done: SumUp → POS and cash deposits → DEPOSITI on income without a voce
 }
 const defaultOpeningDate = '2026-01-01'
 /** What completeness and splits need to look up. */
@@ -76,7 +84,10 @@ const categoryNames = [
   'SPESE · RISTRUTTURAZIONI', 'ACQUISTI · RAGUSA', 'ACQUISTI · PALERMO',
 ]
 
-const sectors: Entity[] = ['Nord', 'Centro', 'Sud', 'Isole'].map((name, i) => ({ id: `s${i + 1}`, name }))
+const sectors: Entity[] = [
+  ...['Nord', 'Centro', 'Sud', 'Isole'].map((name, i) => ({ id: `s${i + 1}`, name })),
+  { id: 's-pieta', name: 'OPERA DELLA PIETÀ' }, // the fund that receives 30% of each sector's deposits and SumUp
+]
 const churches: Entity[] = churchNames.map((name, i) => ({
   id: `c${i + 1}`, name,
   sectorId: i === 0 ? '' : i < 36 ? (i < 15 ? 's3' : i < 31 ? 's1' : 's1') : i < 40 ? 's4' : i < 47 ? 's2' : 's3',
@@ -127,6 +138,39 @@ function presetSuppliers(churchList: Entity[], categoryList: Entity[], groupsLis
   }))
 }
 
+/** Default base of the 30% rule: deposits and SumUp (ENTRATE · DEPOSITI and ENTRATE · POS). */
+function defaultPietaCategories(categoryList: Entity[], groupsList: Group[]) {
+  return ['DEPOSITI', 'POS'].map(name => findCategory(categoryList, groupsList, name, 'ENTRATE')?.id).filter((id): id is string => Boolean(id))
+}
+
+const PIETA_FUND_NAME = 'OPERA DELLA PIETÀ'
+const isFundName = (name: string) => /PIETA|OPERA/.test(normalizeWords(name))
+const isAmmName = (name: string) => /^(AMM|ADM)\b/.test(normalizeWords(name))
+
+/**
+ * Voci in the 30% base. Matched by name as well as by id, so a voce deleted and created again, or a duplicate
+ * with the same name (e.g. two "POS"), still counts. If a chosen voce no longer exists, DEPOSITI and POS are used.
+ */
+function pietaBaseCategories(data: Pick<DataState, 'categories' | 'pietaCategoryIds'>) {
+  const chosen = data.pietaCategoryIds.map(id => data.categories.find(c => c.id === id))
+  const names = new Set(chosen.filter((c): c is Entity => Boolean(c)).map(c => normalizeWords(c.name)))
+  if (chosen.some(c => !c)) { names.add('DEPOSITI'); names.add('POS') }
+  return data.categories.filter(c => names.has(normalizeWords(c.name))).map(c => c.id)
+}
+
+/** The 30% rule as the calculation needs it, resolving the automatic choices (fund by name, AMM/ADM excluded). */
+function pietaRule(data: Pick<DataState, 'sectors' | 'categories' | 'pietaPercent' | 'pietaSectorId' | 'pietaExcludedSectorIds' | 'pietaCategoryIds'>): PietaRule {
+  const sectorId = data.sectors.some(s => s.id === data.pietaSectorId) ? data.pietaSectorId : data.sectors.find(s => isFundName(s.name))?.id || ''
+  const excludedSectorIds = (data.pietaExcludedSectorIds ?? data.sectors.filter(s => isAmmName(s.name)).map(s => s.id)).filter(id => id !== sectorId)
+  return { percent: data.pietaPercent, sectorId, excludedSectorIds, categoryIds: pietaBaseCategories(data) }
+}
+
+/** [POS, DEPOSITI] voci of the ENTRATE group, for the automatic income voci. */
+const incomeVociIds = (categoryList: Entity[], groupsList: Group[]): [string, string] => [
+  findCategory(categoryList, groupsList, 'POS', 'ENTRATE')?.id || '',
+  findCategory(categoryList, groupsList, 'DEPOSITI', 'ENTRATE')?.id || '',
+]
+
 const defaultFeeCategoryId = (categoryList: Entity[], groupsList: Group[]) =>
   findCategory(categoryList, groupsList, 'IMPOSTE E TASSE', 'SPESE')?.id || ''
 
@@ -153,9 +197,15 @@ const initialData: DataState = {
   suppliers: presetSuppliers(churches, categories, groups),
   supplierFeeCategoryId: defaultFeeCategoryId(categories, groups),
   commissionsAllRows: true,
+  incomeVoci: true,
   feeChurchId: churches.find(c => c.name === 'ADM')?.id || '',
   commissionsAdm: true,
   openingDate: defaultOpeningDate,
+  pietaPercent: 30,
+  pietaSectorId: '',
+  pietaExcludedSectorIds: null,
+  pietaCategoryIds: defaultPietaCategories(categories, groups),
+  pietaFund: true,
 }
 
 const uid = () => `${Date.now()}-${Math.random().toString(36).slice(2)}`
@@ -178,6 +228,7 @@ function Icon({ name, size = 18 }: { name: string; size?: number }) {
     plus: <><path d="M12 5v14M5 12h14"/></>,
     file: <><path d="M6 2h8l4 4v16H6z"/><path d="M14 2v5h5M9 13h6M9 17h6"/></>,
     chevron: <path d="m9 18 6-6-6-6"/>,
+    chart: <><path d="M4 20V10M10 20V4M16 20v-7M21 20H3"/></>,
     wallet: <><path d="M4 7h14a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a1 1 0 0 1-1-1V7Z"/><path d="M4 7l11-3v3M16 13.5h.01"/></>,
     cloud: <path d="M7 18h10a4 4 0 0 0 .5-7.97A6 6 0 0 0 6 9.5 4.25 4.25 0 0 0 7 18Z"/>,
     clock: <><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></>,
@@ -307,14 +358,42 @@ function migrate(data: DataState): DataState {
       ? { ...m, churchId: adm } : m)
     : switched
   // First time the rent table / commission rules are loaded: also fill the movements already saved (empty fields only).
-  const movements = hasSuppliers && !firstRun && !firstAdm ? deduped
+  const ruled = hasSuppliers && !firstRun && !firstAdm ? deduped
     : applySupplierRules(toAdm, suppliers, supplierFeeCategoryId, feeChurchId).movements
-  return {
+  // Once: SumUp payouts and cash deposits already imported without a voce get POS / DEPOSITI.
+  const movements = withGroups.incomeVoci ? ruled : applyIncomeVoci(ruled, ...incomeVociIds(withGroups.categories, withGroups.groups)).movements
+  return pinPietaSectors({
     ...withGroups, churches, movements, suppliers, supplierFeeCategoryId, commissionsAllRows: true,
-    feeChurchId, commissionsAdm: true,
+    feeChurchId, commissionsAdm: true, incomeVoci: true,
     openingDate: withGroups.openingDate || defaultOpeningDate,
+    pietaPercent: typeof withGroups.pietaPercent === 'number' ? withGroups.pietaPercent : 30,
+    // Once: the fund becomes a sector of its own and the base becomes deposits + SumUp.
+    ...(withGroups.pietaFund ? {
+      pietaSectorId: withGroups.pietaSectorId || '',
+      pietaExcludedSectorIds: withGroups.pietaExcludedSectorIds ?? null,
+      pietaCategoryIds: Array.isArray(withGroups.pietaCategoryIds) ? withGroups.pietaCategoryIds : defaultPietaCategories(withGroups.categories, withGroups.groups),
+    } : {
+      sectors: (withGroups.sectors || []).some(s => isFundName(s.name))
+        ? withGroups.sectors : [...(withGroups.sectors || []), { id: 's-pieta', name: PIETA_FUND_NAME }],
+      pietaSectorId: '',
+      pietaExcludedSectorIds: null,
+      pietaCategoryIds: defaultPietaCategories(withGroups.categories, withGroups.groups),
+    }),
+    pietaFund: true,
     posTransactions: repairPosLinks(movements, withGroups.posTransactions || []),
-  }
+  })
+}
+
+/**
+ * Remembers the fund and the excluded sectors by id (found by name the first time), so sectors can be renamed
+ * freely — e.g. the fund renamed to "AMM" keeps receiving the 30%.
+ */
+function pinPietaSectors(data: DataState): DataState {
+  const rule = pietaRule(data)
+  const pietaSectorId = rule.sectorId
+  const pietaExcludedSectorIds = (data.pietaExcludedSectorIds ?? rule.excludedSectorIds).filter(id => id !== pietaSectorId && data.sectors.some(s => s.id === id))
+  if (pietaSectorId === data.pietaSectorId && JSON.stringify(pietaExcludedSectorIds) === JSON.stringify(data.pietaExcludedSectorIds)) return data
+  return { ...data, pietaSectorId, pietaExcludedSectorIds }
 }
 
 /** More than 2 decimals means the amount was misread by an older version (e.g. "1,768.77" read as 1,76877). */
@@ -350,8 +429,9 @@ function useStoredData() {
 
 function App() {
   const [data, setData, applyRemote, dirtyRef] = useStoredData()
-  const [page, setPage] = useState<'movements' | 'balances' | 'churches' | 'categories' | 'suppliers' | 'sectors' | 'history'>('movements')
+  const [page, setPage] = useState<'movements' | 'balances' | 'report' | 'churches' | 'categories' | 'suppliers' | 'sectors' | 'history'>('movements')
   const [openingOpen, setOpeningOpen] = useState(false)
+  const [pietaOpen, setPietaOpen] = useState(false)
   const [editingSupplier, setEditingSupplier] = useState<{ supplier?: Supplier } | null>(null)
   const [search, setSearch] = useState('')
   const [status, setStatus] = useState('all')
@@ -574,6 +654,7 @@ function App() {
   const nav = [
     { id: 'movements', label: 'Movimenti', icon: 'arrows' },
     { id: 'balances', label: 'Saldi', icon: 'wallet' },
+    { id: 'report', label: 'Report', icon: 'chart' },
     { id: 'churches', label: 'Chiese', icon: 'church' },
     { id: 'categories', label: 'Voci contabili', icon: 'tags' },
     { id: 'suppliers', label: 'Fornitori', icon: 'receipt' },
@@ -757,7 +838,8 @@ function App() {
           </div>
           <div className="table-footer"><span>{filtered.length} movimenti visualizzati</span><span>Le modifiche vengono salvate automaticamente</span></div>
         </section>
-      </> : page === 'balances' ? <BalancesPage data={data} lookup={lookup} onOpening={() => setOpeningOpen(true)}/>
+      </> : page === 'balances' ? <BalancesPage data={data} lookup={lookup} onOpening={() => setOpeningOpen(true)} onPieta={() => setPietaOpen(true)}/>
+      : page === 'report' ? <ReportPage data={data} lookup={lookup} onPieta={() => setPietaOpen(true)}/>
       : page === 'history' ? <HistoryPage history={drive.history} connected={drive.connected} onConnect={() => setDriveOpen(true)}/>
       : page === 'suppliers' ? <SuppliersPage data={data}
         onAdd={() => setEditingSupplier({})}
@@ -782,7 +864,10 @@ function App() {
       const pos = matchPosMovements(merged.added, data.posTransactions)
       const carded = applyCardRules(pos.movements, data.churches)
       const assigned = carded.assigned
-      const { movements: added, filled } = applySupplierRules(carded.movements, data.suppliers, data.supplierFeeCategoryId, data.feeChurchId)
+      const supplied = applySupplierRules(carded.movements, data.suppliers, data.supplierFeeCategoryId, data.feeChurchId)
+      const income = applyIncomeVoci(supplied.movements, ...incomeVociIds(data.categories, data.groups))
+      const added = income.movements
+      const filled = supplied.filled + income.filled
       const skipped = merged.skipped
       setImportOpen(false)
       if (!added.length) { notify('Nessun movimento nuovo: tutte le righe erano già presenti'); return }
@@ -798,7 +883,7 @@ function App() {
         `${added.length} movimenti importati`,
         skipped && `${skipped} doppioni ignorati`,
         assigned && `${assigned} chiese da carta`,
-        filled && `${filled} da fornitori e commissioni`,
+        filled && `${filled} compilati in automatico`,
         pos.matched && `${pos.matched} accrediti POS ripartiti`,
         pos.mismatched && `${pos.mismatched} POS con totale diverso`,
       ].filter(Boolean).join(' · '))
@@ -810,6 +895,11 @@ function App() {
     })()}
     {editing && <EntityModal type={editing.type} entity={editing.entity} initialGroupId={editing.groupId} sectors={data.sectors} groups={data.groups} onClose={() => setEditing(null)} onSave={saveEntity}/>}
     {driveOpen && <DriveModal drive={drive} onClose={() => { setDriveOpen(false); drive.clearAfterLogin() }}/>}
+    {pietaOpen && <PietaModal data={data} onClose={() => setPietaOpen(false)} onSave={patch => {
+      setData(d => ({ ...d, ...patch }))
+      setPietaOpen(false)
+      notify(`${PIETA_LABEL}: regola aggiornata`)
+    }}/>}
     {openingOpen && <OpeningModal data={data} onClose={() => setOpeningOpen(false)} onSave={(openingDate, amounts) => {
       setData(d => ({ ...d, openingDate, sectors: d.sectors.map(s => ({ ...s, openingBalance: amounts[s.id] || 0 })) }))
       setOpeningOpen(false)
@@ -1053,72 +1143,152 @@ function HistoryPage({ history, connected, onConnect }: { history: HistoryEntry[
 const monthName = (year: number, month: number) =>
   new Intl.DateTimeFormat('it-IT', { month: 'long', year: 'numeric' }).format(new Date(year, month - 1, 1)).replace(/^./, x => x.toUpperCase())
 
-/** Sector "virtual accounts": opening balance, flows of the selected period, final balance. */
-function BalancesPage({ data, lookup, onOpening }: { data: DataState; lookup: Lookup; onOpening: () => void }) {
-  const latest = useMemo(() => data.movements.map(m => bankDateISO(m.date)).filter(Boolean).sort().at(-1) || new Date().toISOString().slice(0, 10), [data.movements])
+/** Month (with arrows) or custom from/to period, shared by the Saldi and Report pages. */
+function usePeriod(movements: Movement[]) {
+  const latest = useMemo(() => movements.map(m => bankDateISO(m.date)).filter(Boolean).sort().at(-1) || new Date().toISOString().slice(0, 10), [movements])
   const [mode, setMode] = useState<'month' | 'custom'>('month')
   const [ym, setYm] = useState(() => ({ year: Number(latest.slice(0, 4)), month: Number(latest.slice(5, 7)) }))
   const [custom, setCustom] = useState(() => monthRange(Number(latest.slice(0, 4)), Number(latest.slice(5, 7))))
-  const [openSector, setOpenSector] = useState<string | null>(null)
-  const period = mode === 'month' ? monthRange(ym.year, ym.month) : custom
+  const range = mode === 'month' ? monthRange(ym.year, ym.month) : custom
   const shiftMonth = (delta: number) => setYm(({ year, month }) => {
     const n = year * 12 + (month - 1) + delta
     return { year: Math.floor(n / 12), month: (n % 12) + 1 }
   })
-  const validRange = Boolean(period.from && period.to && period.from <= period.to)
-  const result = useMemo(() => validRange ? sectorBalances({
+  const valid = Boolean(range.from && range.to && range.from <= range.to)
+  const label = mode === 'month' ? monthName(ym.year, ym.month) : `${formatISO(range.from)} – ${formatISO(range.to)}`
+  return { mode, setMode, ym, custom, setCustom, range, shiftMonth, valid, label }
+}
+type Period = ReturnType<typeof usePeriod>
+
+function PeriodPicker({ period }: { period: Period }) {
+  const { mode, setMode, ym, custom, setCustom, shiftMonth } = period
+  return <>
+    <div className="kind-toggle" role="radiogroup" aria-label="Tipo di periodo">
+      <button role="radio" aria-checked={mode === 'month'} className={cn('both', mode === 'month' && 'active')} onClick={() => setMode('month')}>Mese</button>
+      <button role="radio" aria-checked={mode === 'custom'} className={cn('both', mode === 'custom' && 'active')} onClick={() => setMode('custom')}>Personalizzato</button>
+    </div>
+    {mode === 'month' ? <div className="month-picker">
+      <button title="Mese precedente" onClick={() => shiftMonth(-1)}><Icon name="chevron" size={16}/></button>
+      <strong>{monthName(ym.year, ym.month)}</strong>
+      <button title="Mese successivo" onClick={() => shiftMonth(1)}><Icon name="chevron" size={16}/></button>
+    </div> : <div className="range-picker">
+      <label>Dal <input type="date" value={custom.from} onChange={e => setCustom(c => ({ ...c, from: e.target.value }))}/></label>
+      <label>Al <input type="date" value={custom.to} onChange={e => setCustom(c => ({ ...c, to: e.target.value }))}/></label>
+    </div>}
+  </>
+}
+
+function useSectorBalances(data: DataState, lookup: Lookup, period: Period) {
+  const rule = pietaRule(data)
+  const ruleKey = JSON.stringify(rule)
+  return useMemo(() => period.valid ? sectorBalances({
     movements: data.movements, sectors: data.sectors, churches: data.churches, txById: lookup.txById,
-    openingDate: data.openingDate, from: period.from, to: period.to,
-  }) : null, [data.movements, data.sectors, data.churches, data.openingDate, lookup.txById, period.from, period.to, validRange])
+    openingDate: data.openingDate, from: period.range.from, to: period.range.to, pieta: rule,
+  }) : null, // eslint-disable-next-line react-hooks/exhaustive-deps
+  [data.movements, data.sectors, data.churches, data.openingDate, lookup.txById, period.range.from, period.range.to, period.valid, ruleKey])
+}
+
+const PIETA_STATUS_TEXT: Record<PietaStatus, string> = {
+  included: '✓ inclusa nel 30%',
+  'not-in-base': 'esclusa: voce non nella regola',
+  'no-voce': 'esclusa: senza voce',
+  'excluded-sector': 'esclusa: il settore non versa',
+  fund: 'cassa: non versa a sé stessa',
+  unassigned: 'esclusa: senza settore',
+  'no-fund': 'nessuna cassa impostata',
+}
+
+/** Like the user's diagram: each sector's virtual account sends its share into the central "Opera della pietà" box. */
+function PietaDiagram({ data, rule, rows, fundRow, sectorName }: {
+  data: DataState; rule: PietaRule; rows: SectorBalanceRow[]; fundRow: SectorBalanceRow; sectorName: (id: string) => string
+}) {
+  const payers = rows.filter(r => r.sectorId !== rule.sectorId && r.sectorId !== UNASSIGNED && !rule.excludedSectorIds.includes(r.sectorId))
+  const half = Math.ceil(payers.length / 2)
+  const card = (r: SectorBalanceRow) => <div className="pieta-source" key={r.sectorId}>
+    <strong>{sectorName(r.sectorId)}</strong>
+    <span>Versamenti e SumUp {euro.format(r.pietaBase)}</span>
+    <b>{r.pieta ? `${rule.percent}% → ${euro.format(-r.pieta)}` : '—'}</b>
+  </div>
+  const base = data.pietaCategoryIds.map(id => data.categories.find(c => c.id === id)?.name).filter(Boolean).join(' + ')
+  return <div className="pieta-diagram" aria-label={`${PIETA_LABEL}: ${euro.format(fundRow.pieta)} nel periodo`}>
+    <div className="pieta-sources">{payers.slice(0, half).map(card)}</div>
+    <div className="pieta-center">
+      <span>{rule.percent}% di {base || 'nessuna voce'}, prima delle spese</span>
+      <strong>{PIETA_LABEL.replace('e altre', 'ed altri').toUpperCase()}</strong>
+      <b>{euro.format(fundRow.pieta)}</b>
+      <small>nel periodo · saldo della cassa {euro.format(fundRow.final)}</small>
+    </div>
+    <div className="pieta-sources">{payers.slice(half).map(card)}</div>
+  </div>
+}
+
+/** Sector "virtual accounts": opening balance, flows of the selected period, final balance. */
+function BalancesPage({ data, lookup, onOpening, onPieta }: { data: DataState; lookup: Lookup; onOpening: () => void; onPieta: () => void }) {
+  const period = usePeriod(data.movements)
+  const [openSector, setOpenSector] = useState<string | null>(null)
+  const result = useSectorBalances(data, lookup, period)
+  const rule = pietaRule(data)
 
   const sectorName = (id: string) => id === UNASSIGNED ? 'Non assegnato' : data.sectors.find(s => s.id === id)?.name || 'Settore eliminato'
   const churchName = (id: string) => id ? data.churches.find(c => c.id === id)?.name || 'Chiesa eliminata' : 'Senza chiesa'
   const money = (n: number, signed = false) => <span className={cn('money', signed && n < 0 && 'neg')}>{euro.format(n)}</span>
+  // Sectors in name order, then the fund (it receives, not pays), then "Non assegnato".
+  const order = (id: string) => id === UNASSIGNED ? 2 : id === rule.sectorId ? 1 : 0
   const rows = (result?.rows || []).filter(r => r.sectorId !== UNASSIGNED || r.initial || r.in || r.out)
-    .sort((a, b) => a.sectorId === UNASSIGNED ? 1 : b.sectorId === UNASSIGNED ? -1 : sectorName(a.sectorId).localeCompare(sectorName(b.sectorId)))
+    .sort((a, b) => order(a.sectorId) - order(b.sectorId) || sectorName(a.sectorId).localeCompare(sectorName(b.sectorId)))
+  const fundRow = result?.rows.find(r => r.sectorId === rule.sectorId)
+  const totalPaid = round2(rows.reduce((s, r) => s + (r.pieta < 0 ? -r.pieta : 0), 0))
 
   return <>
     <section className="page-heading registry-heading">
-      <div><p className="eyebrow">CONTI VIRTUALI</p><h1>Saldi per settore</h1><p>Saldo iniziale, entrate e uscite del periodo e saldo finale di ogni settore, calcolati dai movimenti categorizzati.</p></div>
-      <button className="secondary" onClick={onOpening}><Icon name="edit" size={16}/>Saldi di apertura</button>
+      <div><p className="eyebrow">CONTI VIRTUALI</p><h1>Saldi per settore</h1><p>Per ogni settore: saldo iniziale, entrate, il {rule.percent}% all'Opera della pietà (tolto prima delle spese), spese e saldo finale.</p></div>
+      <div className="heading-actions">
+        <button className="secondary" onClick={onPieta}><Icon name="edit" size={16}/>Regola {data.pietaPercent}%</button>
+        <button className="secondary" onClick={onOpening}><Icon name="edit" size={16}/>Saldi di apertura</button>
+      </div>
     </section>
     <section className="registry-card">
       <div className="registry-tools period-tools">
-        <div className="kind-toggle" role="radiogroup" aria-label="Tipo di periodo">
-          <button role="radio" aria-checked={mode === 'month'} className={cn('both', mode === 'month' && 'active')} onClick={() => setMode('month')}>Mese</button>
-          <button role="radio" aria-checked={mode === 'custom'} className={cn('both', mode === 'custom' && 'active')} onClick={() => setMode('custom')}>Personalizzato</button>
-        </div>
-        {mode === 'month' ? <div className="month-picker">
-          <button title="Mese precedente" onClick={() => shiftMonth(-1)}><Icon name="chevron" size={16}/></button>
-          <strong>{monthName(ym.year, ym.month)}</strong>
-          <button title="Mese successivo" onClick={() => shiftMonth(1)}><Icon name="chevron" size={16}/></button>
-        </div> : <div className="range-picker">
-          <label>Dal <input type="date" value={custom.from} onChange={e => setCustom(c => ({ ...c, from: e.target.value }))}/></label>
-          <label>Al <input type="date" value={custom.to} onChange={e => setCustom(c => ({ ...c, to: e.target.value }))}/></label>
-        </div>}
+        <PeriodPicker period={period}/>
         <span>Apertura al {formatISO(data.openingDate)}</span>
       </div>
-      {!validRange && <p className="balance-note warn">Scegli un periodo valido (la data “dal” deve precedere la data “al”).</p>}
-      {validRange && period.from < data.openingDate && <p className="balance-note warn">Il periodo inizia prima della data di apertura: i movimenti prima del {formatISO(data.openingDate)} non sono conteggiati.</p>}
+      {!period.valid && <p className="balance-note warn">Scegli un periodo valido (la data “dal” deve precedere la data “al”).</p>}
+      {period.valid && period.range.from < data.openingDate && <p className="balance-note warn">Il periodo inizia prima della data di apertura: i movimenti prima del {formatISO(data.openingDate)} non sono conteggiati.</p>}
+      {result && !result.pietaActive && rule.percent > 0 && <p className="balance-note warn">
+        {PIETA_LABEL} ({rule.percent}%) non calcolata: manca la cassa. Crea un settore “Opera della pietà” nella pagina Settori, oppure sceglilo in “Regola {rule.percent}%”.</p>}
+      {(() => {
+        const fundName = data.sectors.find(s => s.id === rule.sectorId)?.name
+        const twins = fundName ? data.sectors.filter(s => s.id !== rule.sectorId && normalizeWords(s.name) === normalizeWords(fundName)) : []
+        return twins.length > 0 && <p className="balance-note warn">
+          Ci sono due settori “{fundName}”: quello che riceve il {rule.percent}% è la cassa dell'Opera della pietà. Se sono la stessa cosa, sposta le chiese
+          dell'altro settore (es. ADM) nella cassa dalla pagina Chiese e poi elimina l'altro settore dalla pagina Settori.</p>
+      })()}
+      {result && result.pietaActive && fundRow && <PietaDiagram data={data} rule={rule} rows={rows} fundRow={fundRow} sectorName={sectorName}/>}
       {result && <>
         <div className="table-wrap">
           <table className="balance-table">
-            <thead><tr><th>Settore</th><th>Saldo iniziale</th><th>Entrate</th><th>Uscite</th><th>Saldo finale</th></tr></thead>
+            <thead><tr><th>Settore</th><th>Saldo iniziale</th><th>Entrate</th><th>{rule.percent}% Opera della pietà</th><th>Spese</th><th>Saldo finale</th></tr></thead>
             <tbody>{rows.map(r => {
               const isOpen = openSector === r.sectorId
               const unassigned = r.sectorId === UNASSIGNED
+              const isFund = r.sectorId === rule.sectorId
+              const note = unassigned ? `${result.unassignedTodo} movimenti senza chiesa o settore`
+                : isFund ? `Cassa Opera della pietà: riceve il ${rule.percent}% dai settori`
+                : rule.excludedSectorIds.includes(r.sectorId) ? `${r.movements} movimenti · non versa il ${rule.percent}%`
+                : `${r.movements} movimenti nel periodo`
               return <Fragment key={r.sectorId || 'none'}>
-                <tr className={cn(unassigned && 'unassigned', isOpen && 'is-open')}>
+                <tr className={cn(unassigned && 'unassigned', isFund && 'fund-row', isOpen && 'is-open')}>
                   <td><button type="button" className="sector-toggle" aria-expanded={isOpen} onClick={() => setOpenSector(isOpen ? null : r.sectorId)}>
                     <span className="description-chevron"><Icon name="chevron" size={14}/></span>
-                    <span><strong>{sectorName(r.sectorId)}</strong><small>{unassigned ? `${result.unassignedTodo} movimenti senza chiesa o settore` : `${r.movements} movimenti nel periodo`}</small></span>
+                    <span><strong>{sectorName(r.sectorId)}</strong><small>{note}</small></span>
                   </button></td>
                   <td>{money(r.initial, true)}</td>
                   <td className="positive">{money(r.in)}</td>
+                  <td className={cn('pieta-cell', r.pieta > 0 && 'received')}>{r.pieta ? <>{r.pieta > 0 ? '+' : '−'} {euro.format(Math.abs(r.pieta))}</> : '—'}</td>
                   <td className="negative">{money(r.out)}</td>
                   <td className="final">{money(r.final, true)}</td>
                 </tr>
-                {isOpen && <tr className="detail-row"><td colSpan={5}>
+                {isOpen && <tr className="detail-row"><td colSpan={6}>
                   <div className="balance-detail">
                     <div>
                       <h3>Per chiesa</h3>
@@ -1132,20 +1302,32 @@ function BalancesPage({ data, lookup, onOpening }: { data: DataState; lookup: Lo
                       {r.byCategory.size ? <table className="mini-table"><thead><tr><th></th><th>Entrate</th><th>Uscite</th></tr></thead><tbody>
                         {[...r.byCategory.entries()].sort((a, b) => (categoryLabel(data, a[0]) || '~').localeCompare(categoryLabel(data, b[0]) || '~')).map(([id, f]) =>
                           <tr key={id || 'none'}><td>{categoryLabel(data, id) || 'Senza voce'}</td><td>{money(f.in)}</td><td>{money(f.out)}</td></tr>)}
+                        {r.pieta !== 0 && <tr className="pieta-row"><td>{PIETA_LABEL} ({rule.percent}%)</td><td>{r.pieta > 0 ? money(r.pieta) : '—'}</td><td>{r.pieta < 0 ? money(-r.pieta) : '—'}</td></tr>}
                       </tbody></table> : <p className="pos-note">Nessun movimento nel periodo.</p>}
                     </div>
+                    {r.pietaCheck.length > 0 && <div className="pieta-check">
+                      <h3>Base del {rule.percent}% — quali entrate contano</h3>
+                      <table className="mini-table"><tbody>
+                        {r.pietaCheck.map(c => <tr key={`${c.status}|${c.categoryId}`} className={c.status === 'included' ? 'included' : 'skipped'}>
+                          <td>{c.categoryId ? categoryLabel(data, c.categoryId) || 'Voce eliminata' : 'Senza voce'}</td>
+                          <td>{PIETA_STATUS_TEXT[c.status]}</td>
+                          <td>{money(c.amount)}</td>
+                        </tr>)}
+                      </tbody></table>
+                      <p className="pos-note">Contano solo le entrate con le voci della regola ({data.categories.filter(c => rule.categoryIds.includes(c.id)).map(c => categoryLabel(data, c.id)).join(', ') || 'nessuna'}): per cambiarle usa “Regola {rule.percent}%”.</p>
+                    </div>}
                   </div>
                 </td></tr>}
               </Fragment>
             })}</tbody>
-            <tfoot><tr><td>Totale</td><td>{money(result.total.initial, true)}</td><td>{money(result.total.in)}</td><td>{money(result.total.out)}</td><td>{money(result.total.final, true)}</td></tr></tfoot>
+            <tfoot><tr><td>Totale</td><td>{money(result.total.initial, true)}</td><td>{money(result.total.in)}</td><td className="pieta-cell">{totalPaid ? `${euro.format(totalPaid)} → cassa` : '—'}</td><td>{money(result.total.out)}</td><td>{money(result.total.final, true)}</td></tr></tfoot>
           </table>
         </div>
         <div className="table-footer">
           <span className={result.balanced ? 'ok-text' : 'warn-text'}>{result.balanced
-            ? `Quadratura con l'estratto: entrate ${euro.format(result.bank.in)} · uscite ${euro.format(result.bank.out)}`
-            : `Attenzione: i totali non coincidono con l'estratto (entrate ${euro.format(result.bank.in)} · uscite ${euro.format(result.bank.out)})`}</span>
-          <span>{formatISO(period.from)} – {formatISO(period.to)}</span>
+            ? `Quadratura con l'estratto: entrate ${euro.format(result.bank.in)} · spese ${euro.format(result.bank.out)}`
+            : `Attenzione: i totali non coincidono con l'estratto (entrate ${euro.format(result.bank.in)} · spese ${euro.format(result.bank.out)})`}</span>
+          <span>{formatISO(period.range.from)} – {formatISO(period.range.to)}</span>
         </div>
       </>}
     </section>
@@ -1173,6 +1355,220 @@ function OpeningModal({ data, onClose, onSave }: {
         <div className="opening-total"><span>Totale</span><b>{euro.format(total)}</b></div>
       </div>
       <div className="modal-footer"><button className="secondary" onClick={onClose}>Annulla</button><button className="primary" disabled={!date} onClick={() => onSave(date, amounts)}>Salva</button></div>
+    </div>
+  </div>
+}
+
+/**
+ * Report for one sector over a period. The summary reads top to bottom like the user's diagram:
+ * deposits and SumUp → minus the share for the Opera della pietà → what is left → other income → expenses → balance.
+ */
+function ReportPage({ data, lookup, onPieta }: { data: DataState; lookup: Lookup; onPieta: () => void }) {
+  const period = usePeriod(data.movements)
+  const result = useSectorBalances(data, lookup, period)
+  const rule = pietaRule(data)
+  const sorted = [...data.sectors].sort((a, b) => Number(a.id === rule.sectorId) - Number(b.id === rule.sectorId) || a.name.localeCompare(b.name))
+  const [sectorChoice, setSectorChoice] = useState<string | null>(null)
+  const sectorId = sectorChoice ?? sorted[0]?.id ?? UNASSIGNED
+  const [openVoce, setOpenVoce] = useState<string | null>(null)
+  const row = result?.rows.find(r => r.sectorId === sectorId)
+  const sectorName = (id: string) => id === UNASSIGNED ? 'Non assegnato' : data.sectors.find(s => s.id === id)?.name || 'Settore eliminato'
+  const churchName = (id: string) => id ? data.churches.find(c => c.id === id)?.name || 'Chiesa eliminata' : 'Senza chiesa'
+  const money = (n: number, signed = false) => <span className={cn('money', signed && n < 0 && 'neg')}>{euro.format(n)}</span>
+  const isFund = Boolean(result?.pietaActive) && sectorId === rule.sectorId
+  const pays = Boolean(result?.pietaActive) && !isFund && sectorId !== UNASSIGNED && !rule.excludedSectorIds.includes(sectorId)
+  const shareLabel = `${rule.percent}% ${PIETA_LABEL}`
+
+  // Summary, in the order the money moves.
+  type Step = { label: string; amount: number; kind: 'base' | 'minus' | 'plus' | 'result'; note?: string }
+  const steps: Step[] = []
+  if (row) {
+    const share = round2(-row.pieta)
+    const balance = round2(row.in + row.pieta - row.out)
+    if (pays) {
+      steps.push(
+        { label: 'Versamenti e SumUp', amount: row.pietaBase, kind: 'base' },
+        { label: shareLabel, amount: share, kind: 'minus', note: 'tolto prima delle spese, va alla cassa' },
+        { label: 'Disponibile dopo il ' + rule.percent + '%', amount: round2(row.pietaBase - share), kind: 'result' },
+        { label: 'Altre entrate', amount: round2(row.in - row.pietaBase), kind: 'plus', note: 'bonifici, fondo biblico…' },
+        { label: 'Spese', amount: row.out, kind: 'minus' },
+        { label: 'Saldo del periodo', amount: balance, kind: 'result' },
+      )
+    } else if (isFund) {
+      steps.push(
+        { label: `Ricevuto dai settori (${rule.percent}%)`, amount: row.pieta, kind: 'base' },
+        { label: 'Altre entrate', amount: row.in, kind: 'plus' },
+        { label: 'Spese', amount: row.out, kind: 'minus' },
+        { label: 'Saldo del periodo', amount: balance, kind: 'result' },
+      )
+    } else {
+      steps.push(
+        { label: 'Entrate', amount: row.in, kind: 'base', note: sectorId === UNASSIGNED ? undefined : `non versa il ${rule.percent}%` },
+        { label: 'Spese', amount: row.out, kind: 'minus' },
+        { label: 'Saldo del periodo', amount: balance, kind: 'result' },
+      )
+    }
+  }
+
+  // Voci split into income and expenses (by their flow in the period), each grouped like the voci.
+  type Line = { id: string; label: string; flow: { in: number; out: number } }
+  const groupName = (id: string) => data.groups.find(g => g.id === data.categories.find(c => c.id === id)?.groupId)?.name || 'Senza gruppo'
+  const lines: Line[] = [...(row?.byCategory.entries() || [])]
+    .map(([id, flow]) => ({ id, label: data.categories.find(c => c.id === id)?.name || 'Senza voce', flow }))
+  const side = (income: boolean) => {
+    const own = lines.filter(l => (l.flow.in >= l.flow.out) === income)
+    const titles = [...new Set(own.map(l => groupName(l.id)))].sort((a, b) => a === 'Senza gruppo' ? 1 : b === 'Senza gruppo' ? -1 : a.localeCompare(b))
+    return titles.map(title => ({ title, lines: own.filter(l => groupName(l.id) === title).sort((a, b) => a.label.localeCompare(b.label)) }))
+  }
+  const incomeSections = side(true)
+  const expenseSections = side(false)
+  const sum = (ls: Line[], pick: 'in' | 'out') => round2(ls.reduce((s, l) => s + l.flow[pick], 0))
+
+  const lineRows = (l: Line) => {
+    const isOpen = openVoce === l.id
+    const churches = [...(row?.byCategoryChurch.get(l.id)?.entries() || [])].sort((a, b) => (b[1].in + b[1].out) - (a[1].in + a[1].out))
+    return <Fragment key={l.id || 'none'}>
+      <tr className={cn(isOpen && 'is-open')}>
+        <td><button type="button" className="sector-toggle" aria-expanded={isOpen} disabled={!churches.length} onClick={() => setOpenVoce(isOpen ? null : l.id)}>
+          <span className="description-chevron">{churches.length > 0 && <Icon name="chevron" size={14}/>}</span>
+          <span><strong>{l.label}</strong></span>
+        </button></td>
+        <td className="positive">{l.flow.in ? money(l.flow.in) : '—'}</td>
+        <td className="negative">{l.flow.out ? money(l.flow.out) : '—'}</td>
+        <td>{money(round2(l.flow.in - l.flow.out), true)}</td>
+      </tr>
+      {isOpen && churches.map(([key, f]) => <tr key={key || 'none'} className="report-church">
+        <td>{churchName(key)}</td><td>{f.in ? money(f.in) : '—'}</td><td>{f.out ? money(f.out) : '—'}</td><td>{money(round2(f.in - f.out), true)}</td>
+      </tr>)}
+    </Fragment>
+  }
+  const section = (title: string, ls: Line[]) => <tbody key={title}>
+    <tr className="report-group"><td colSpan={4}>{title}</td></tr>
+    {ls.map(lineRows)}
+    <tr className="report-subtotal"><td>Totale {title.toLowerCase()}</td><td>{money(sum(ls, 'in'))}</td><td>{money(sum(ls, 'out'))}</td><td>{money(round2(sum(ls, 'in') - sum(ls, 'out')), true)}</td></tr>
+  </tbody>
+  const pietaOpen = openVoce === '__pieta'
+  const pietaRow = row && row.pieta !== 0 && <tbody key="pieta">
+    <tr className="report-group pieta-group"><td colSpan={4}>{isFund ? `Ricevuto dai settori (${rule.percent}%)` : `${rule.percent}% Opera della pietà — prima delle spese`}</td></tr>
+    <tr className={cn('pieta-row', pietaOpen && 'is-open')}>
+      <td><button type="button" className="sector-toggle" aria-expanded={pietaOpen} disabled={!isFund} onClick={() => setOpenVoce(pietaOpen ? null : '__pieta')}>
+        <span className="description-chevron">{isFund && <Icon name="chevron" size={14}/>}</span>
+        <span><strong>{PIETA_LABEL}</strong><small>{isFund ? 'dai conti virtuali dei settori' : `${rule.percent}% di ${euro.format(row.pietaBase)} di versamenti e SumUp`}</small></span>
+      </button></td>
+      <td className="positive">{row.pieta > 0 ? money(row.pieta) : '—'}</td>
+      <td className="negative">{row.pieta < 0 ? money(-row.pieta) : '—'}</td>
+      <td>{money(row.pieta, true)}</td>
+    </tr>
+    {pietaOpen && [...row.pietaFrom.entries()].sort((a, b) => b[1] - a[1]).map(([id, amount]) => <tr key={id} className="report-church">
+      <td>{sectorName(id)}</td><td>{money(amount)}</td><td>—</td><td>{money(amount)}</td>
+    </tr>)}
+  </tbody>
+
+  const exportExcel = () => {
+    if (!row) return
+    const aoa: (string | number)[][] = [['Report per settore', sectorName(sectorId)], ['Periodo', period.label], []]
+    for (const s of steps) aoa.push([s.kind === 'minus' ? `− ${s.label}` : s.kind === 'plus' ? `+ ${s.label}` : s.kind === 'result' ? `= ${s.label}` : s.label, s.kind === 'minus' ? -s.amount : s.amount])
+    aoa.push([], ['Gruppo', 'Voce', 'Entrate', 'Uscite', 'Netto'])
+    for (const s of incomeSections) for (const l of s.lines) aoa.push([s.title, l.label, l.flow.in, l.flow.out, round2(l.flow.in - l.flow.out)])
+    if (row.pieta) aoa.push(['', `${rule.percent}% ${PIETA_LABEL}`, Math.max(row.pieta, 0), Math.max(-row.pieta, 0), row.pieta])
+    for (const s of expenseSections) for (const l of s.lines) aoa.push([s.title, l.label, l.flow.in, l.flow.out, round2(l.flow.in - l.flow.out)])
+    const sheet = XLSX.utils.aoa_to_sheet(aoa)
+    sheet['!cols'] = [{ wch: 34 }, { wch: 46 }, { wch: 14 }, { wch: 14 }, { wch: 14 }]
+    const book = XLSX.utils.book_new()
+    XLSX.utils.book_append_sheet(book, sheet, 'Report')
+    XLSX.writeFile(book, `Report ${sectorName(sectorId)} - ${period.label}.xlsx`.replace(/[\\/:*?"<>|]/g, '-'))
+  }
+
+  return <>
+    <section className="page-heading registry-heading">
+      <div><p className="eyebrow">ANALISI</p><h1>Report per settore</h1><p>Quanto ogni settore ha ricevuto, versato all'Opera della pietà e speso in ogni voce nel periodo scelto.</p></div>
+      <div className="heading-actions">
+        <button className="secondary" onClick={onPieta}><Icon name="edit" size={16}/>Regola {data.pietaPercent}%</button>
+        <button className="primary" disabled={!row} onClick={exportExcel}><Icon name="file" size={16}/>Esporta Excel</button>
+      </div>
+    </section>
+    <section className="registry-card">
+      <div className="registry-tools period-tools">
+        <label className="fee-setting"><span>Settore</span>
+          <select className="row-select" value={sectorId} onChange={e => { setSectorChoice(e.target.value); setOpenVoce(null) }}>
+            {sorted.map(s => <option key={s.id} value={s.id}>{s.name}{s.id === rule.sectorId ? ' (cassa)' : ''}</option>)}
+            <option value={UNASSIGNED}>Non assegnato</option>
+          </select>
+        </label>
+        <PeriodPicker period={period}/>
+      </div>
+      {!period.valid && <p className="balance-note warn">Scegli un periodo valido (la data “dal” deve precedere la data “al”).</p>}
+      {!data.sectors.length && <p className="balance-note warn">Nessun settore: creali nella pagina Settori e assegna le chiese.</p>}
+      {row && <>
+        <ol className="waterfall">
+          {steps.map((s, i) => <li key={i} className={s.kind}>
+            <span className="waterfall-sign">{s.kind === 'minus' ? '−' : s.kind === 'plus' ? '+' : s.kind === 'result' ? '=' : ''}</span>
+            <span className="waterfall-label">{s.label}{s.note && <small>{s.note}</small>}</span>
+            <strong className={cn(s.kind === 'result' && s.amount < 0 && 'neg')}>{euro.format(s.amount)}</strong>
+          </li>)}
+        </ol>
+        {lines.length || row.pieta ? <div className="table-wrap">
+          <table className="balance-table report-table">
+            <thead><tr><th>Voce</th><th>Entrate</th><th>Uscite</th><th>Netto</th></tr></thead>
+            {incomeSections.map(s => section(s.title, s.lines))}
+            {pietaRow}
+            {expenseSections.map(s => section(s.title, s.lines))}
+            <tfoot><tr><td>Saldo del periodo</td><td>{money(round2(row.in + Math.max(row.pieta, 0)))}</td><td>{money(round2(row.out + Math.max(-row.pieta, 0)))}</td><td>{money(round2(row.in + row.pieta - row.out), true)}</td></tr></tfoot>
+          </table>
+        </div> : <div className="empty-state"><Icon name="search" size={28}/><strong>Nessun movimento nel periodo</strong><span>Prova un altro mese o un altro settore.</span></div>}
+        <div className="table-footer"><span>{row.movements} movimenti nel periodo · {sectorName(sectorId)}</span><span>{formatISO(period.range.from)} – {formatISO(period.range.to)}</span></div>
+      </>}
+    </section>
+  </>
+}
+
+function PietaModal({ data, onClose, onSave }: {
+  data: DataState; onClose: () => void
+  onSave: (patch: Pick<DataState, 'pietaPercent' | 'pietaSectorId' | 'pietaExcludedSectorIds' | 'pietaCategoryIds'>) => void
+}) {
+  const [percentText, setPercentText] = useState(String(data.pietaPercent).replace('.', ','))
+  const [sectorId, setSectorId] = useState(data.pietaSectorId)
+  const [ids, setIds] = useState(() => new Set(pietaBaseCategories(data)))
+  const [excluded, setExcluded] = useState(() => new Set(pietaRule(data).excludedSectorIds))
+  const percent = parseAmount(percentText)
+  const auto = pietaRule({ ...data, pietaSectorId: '' }).sectorId
+  const fundId = sectorId || auto
+  const toggle = (id: string, on: boolean) => setIds(prev => { const next = new Set(prev); if (on) next.add(id); else next.delete(id); return next })
+  const toggleExcluded = (id: string, on: boolean) => setExcluded(prev => { const next = new Set(prev); if (on) next.add(id); else next.delete(id); return next })
+  const groupsWithVoci = [...data.groups.map(g => ({ id: g.id, name: g.name })), { id: '', name: 'Senza gruppo' }]
+    .map(g => ({ ...g, voci: data.categories.filter(c => g.id ? c.groupId === g.id : !data.groups.some(x => x.id === c.groupId)) }))
+    .filter(g => g.voci.length)
+  return <div className="modal-backdrop" onMouseDown={e => e.target === e.currentTarget && onClose()}>
+    <div className="modal pos-modal">
+      <div className="modal-header"><div><span>REGOLA</span><h2>{PIETA_LABEL}</h2><p>Prima delle spese, ogni settore versa alla cassa dell'Opera della pietà questa parte dei suoi versamenti e SumUp. È un calcolo: i movimenti bancari non cambiano.</p></div><button onClick={onClose}><Icon name="close"/></button></div>
+      <div className="modal-body pos-modal-body">
+        <label className="field"><span>Percentuale</span><input value={percentText} onChange={e => setPercentText(e.target.value)} inputMode="decimal"/></label>
+        <label className="field"><span>Cassa che riceve</span>
+          <select value={sectorId} onChange={e => setSectorId(e.target.value)}>
+            <option value="">Automatico: {auto ? data.sectors.find(s => s.id === auto)?.name : 'nessun settore “Opera della pietà” trovato'}</option>
+            {data.sectors.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
+          </select>
+        </label>
+        <div className="field"><span>Settori che non versano</span>
+          <section className="pos-day">
+            {data.sectors.filter(s => s.id !== fundId).map(s => <label key={s.id} className="pos-tx">
+              <input type="checkbox" checked={excluded.has(s.id)} onChange={e => toggleExcluded(s.id, e.target.checked)}/>
+              <span className="pos-tx-name">{s.name}</span>
+            </label>)}
+          </section>
+        </div>
+        <div className="field"><span>Entrate su cui si calcola (versamenti e SumUp)</span>
+          {groupsWithVoci.map(g => <section className="pos-day" key={g.id || 'none'}>
+            <div className="pos-day-head"><strong>{g.name}</strong></div>
+            {g.voci.map(v => <label key={v.id} className="pos-tx">
+              <input type="checkbox" checked={ids.has(v.id)} onChange={e => toggle(v.id, e.target.checked)}/>
+              <span className="pos-tx-name">{v.name}</span>
+            </label>)}
+          </section>)}
+        </div>
+      </div>
+      <div className="modal-footer"><button className="secondary" onClick={onClose}>Annulla</button>
+        <button className="primary" disabled={!(percent >= 0 && percent <= 100)} onClick={() => onSave({ pietaPercent: round2(percent), pietaSectorId: fundId, pietaExcludedSectorIds: [...excluded].filter(id => id !== fundId), pietaCategoryIds: [...ids] })}>Salva</button></div>
     </div>
   </div>
 }
