@@ -7,6 +7,11 @@ export type Supplier = {
   churchId: string
   categoryId: string
   keywords: string // voce is set only if the bank text contains one of these (comma separated); empty = always
+  /**
+   * The whole rule (church and voce) applies only if the bank text contains one of these, e.g. a contract/mandate
+   * number: several rules for the same supplier can then send different contracts to different churches.
+   */
+  match?: string
 }
 
 /** The fields supplier rules read and fill. */
@@ -69,19 +74,50 @@ export function payeeText(m: SupplierMovement) {
 
 export const isFeeRow = (m: SupplierMovement) => /^\s*commission/i.test(m.description)
 
-/** Supplier whose whole name appears in the payee as whole words; the longest name wins. */
-export function matchSupplier(m: SupplierMovement, suppliers: Supplier[]) {
-  if (m.direction !== 'out') return undefined
+/** Suppliers whose whole name appears in the payee as whole words (whatever their contract condition). */
+function suppliersByName(m: SupplierMovement, suppliers: Supplier[]) {
+  if (m.direction !== 'out') return []
   const payee = ` ${payeeText(m)} `
-  let best: Supplier | undefined
-  for (const s of suppliers) {
+  return suppliers.filter(s => {
     const words = normalizeWords(s.name).split(' ').filter(Boolean)
-    if (!words.length) continue
-    const pattern = new RegExp(`\\s${words.join('\\s*')}\\s`)
-    if (pattern.test(payee) && (!best || normalizeWords(s.name).length > normalizeWords(best.name).length)) best = s
-  }
-  return best
+    return words.length > 0 && new RegExp(`\\s${words.join('\\s*')}\\s`).test(payee)
+  })
 }
+
+const hasCondition = (s: Supplier) => Boolean(s.match?.trim())
+/** The rule's own condition (e.g. contract number) is met, or it has none. */
+export const conditionMet = (m: SupplierMovement, s: Supplier) => !hasCondition(s) || keywordsMatch(m, s.match || '')
+
+/**
+ * The rule for a payment: name found in the payee and contract condition met.
+ * A rule with a condition (more specific) wins over one without; then the longest name wins.
+ */
+export function matchSupplier(m: SupplierMovement, suppliers: Supplier[]) {
+  return suppliersByName(m, suppliers)
+    .filter(s => conditionMet(m, s))
+    .sort((a, b) => Number(hasCondition(b)) - Number(hasCondition(a)) || normalizeWords(b.name).length - normalizeWords(a.name).length)[0]
+}
+
+/**
+ * Takes back churches set automatically by the old logic, which ignored the contract condition: a payment to a
+ * supplier whose rule now requires a code it does not contain, with that rule's church and no voce (the old logic set
+ * the church but left the voce empty), goes back to no church — unless another rule now gives it that same church.
+ * Fee rows and payments that already have a voce (chosen by hand) stay as they are.
+ */
+export function undoUnmatchedChurches<M extends SupplierMovement>(movements: M[], suppliers: Supplier[]) {
+  let undone = 0
+  const next = movements.map(m => {
+    if (!m.churchId || m.categoryId || m.direction !== 'out' || isFeeRow(m) || m.posTxIds?.length) return m
+    const wrong = suppliersByName(m, suppliers).find(s => hasCondition(s) && !conditionMet(m, s) && s.churchId === m.churchId)
+    if (!wrong || matchSupplier(m, suppliers)?.churchId === m.churchId) return m
+    undone++
+    return { ...m, churchId: '' }
+  })
+  return { movements: undone ? next : movements, undone }
+}
+
+/** A "voce only if" value made only of codes/numbers (e.g. "2931286") is really a contract condition. */
+export const looksLikeContractCode = (keywords: string) => /^[\d\s,;/-]+$/.test(keywords.trim()) && /\d/.test(keywords)
 
 /** True when the voce may be set: no keywords, or the bank text (spaces ignored) contains one of them. */
 export function keywordsMatch(m: SupplierMovement, keywords: string) {

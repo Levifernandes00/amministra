@@ -7,7 +7,10 @@ import {
   mergePosTransactions, payoutDate, posSplit, repairPosLinks, round2,
 } from './pos'
 import { PIETA_LABEL, PietaRule, PietaStatus, SectorBalance as SectorBalanceRow, UNASSIGNED, monthRange, sectorBalances } from './balances'
-import { Supplier, applyIncomeVoci, applySupplierRules, isFeeRow, matchSupplier, normalizeWords, presetRentSuppliers, rentKeywords } from './suppliers'
+import {
+  Supplier, applyIncomeVoci, applySupplierRules, isFeeRow, looksLikeContractCode, matchSupplier, normalizeWords, presetRentSuppliers,
+  rentKeywords, undoUnmatchedChurches,
+} from './suppliers'
 
 type Entity = { id: string; name: string; sectorId?: string; groupId?: string; cards?: string[]; openingBalance?: number }
 type GroupKind = 'in' | 'out' | 'both'
@@ -53,6 +56,7 @@ type DataState = {
   pietaCategoryIds: string[]
   pietaFund?: boolean // migration done: fund sector created, base = deposits + SumUp
   incomeVoci?: boolean // migration done: SumUp → POS and cash deposits → DEPOSITI on income without a voce
+  supplierMatch?: boolean // migration done: code-only "voce only if" moved to the supplier's contract condition
 }
 const defaultOpeningDate = '2026-01-01'
 /** What completeness and splits need to look up. */
@@ -339,7 +343,10 @@ function migrate(data: DataState): DataState {
   const churches = [...(withGroups.churches || []), ...extraChurches.filter(c => !names.has(normalizeText(c.name)))]
   const deduped = dedupeMovements(withGroups.movements || [])
   const hasSuppliers = Array.isArray(withGroups.suppliers)
-  const suppliers = hasSuppliers ? withGroups.suppliers : presetSuppliers(churches, withGroups.categories, withGroups.groups)
+  const loadedSuppliers = hasSuppliers ? withGroups.suppliers : presetSuppliers(churches, withGroups.categories, withGroups.groups)
+  // Once: a "voce only if" made only of codes (e.g. Verisure "2931286") becomes the rule's contract condition.
+  const suppliers = withGroups.supplierMatch ? loadedSuppliers
+    : loadedSuppliers.map(s => !s.match && looksLikeContractCode(s.keywords) ? { ...s, match: s.keywords.trim(), keywords: '' } : s)
   const firstRun = !withGroups.commissionsAllRows
   const taxes = defaultFeeCategoryId(withGroups.categories, withGroups.groups)
   // Commissions now default to IMPOSTE E TASSE: the previous automatic default (SPESE VARIE) is switched once.
@@ -361,10 +368,12 @@ function migrate(data: DataState): DataState {
   const ruled = hasSuppliers && !firstRun && !firstAdm ? deduped
     : applySupplierRules(toAdm, suppliers, supplierFeeCategoryId, feeChurchId).movements
   // Once: SumUp payouts and cash deposits already imported without a voce get POS / DEPOSITI.
-  const movements = withGroups.incomeVoci ? ruled : applyIncomeVoci(ruled, ...incomeVociIds(withGroups.categories, withGroups.groups)).movements
+  const withIncome = withGroups.incomeVoci ? ruled : applyIncomeVoci(ruled, ...incomeVociIds(withGroups.categories, withGroups.groups)).movements
+  // Once: churches the old logic gave to payments without the rule's contract code are taken back.
+  const movements = withGroups.supplierMatch ? withIncome : undoUnmatchedChurches(withIncome, suppliers).movements
   return pinPietaSectors({
     ...withGroups, churches, movements, suppliers, supplierFeeCategoryId, commissionsAllRows: true,
-    feeChurchId, commissionsAdm: true, incomeVoci: true,
+    feeChurchId, commissionsAdm: true, incomeVoci: true, supplierMatch: true,
     openingDate: withGroups.openingDate || defaultOpeningDate,
     pietaPercent: typeof withGroups.pietaPercent === 'number' ? withGroups.pietaPercent : 30,
     // Once: the fund becomes a sector of its own and the base becomes deposits + SumUp.
@@ -544,9 +553,11 @@ function App() {
 
   /** Saves supplier rules and the commission voce/church, then fills existing movements that are still empty. */
   const saveSuppliers = (suppliers: Supplier[], feeCategoryId: string, feeChurchId: string, message: string) => {
-    const { movements, filled } = applySupplierRules(data.movements, suppliers, feeCategoryId, feeChurchId)
+    // A contract condition may have just been added: payments without that code lose the church given automatically.
+    const undo = undoUnmatchedChurches(data.movements, suppliers)
+    const { movements, filled } = applySupplierRules(undo.movements, suppliers, feeCategoryId, feeChurchId)
     setData(d => ({ ...d, suppliers, supplierFeeCategoryId: feeCategoryId, feeChurchId, movements }))
-    notify(`${message}${filled ? ` · ${filled} movimenti compilati` : ''}`)
+    notify([message, filled && `${filled} movimenti compilati`, undo.undone && `${undo.undone} senza il codice tornati senza chiesa`].filter(Boolean).join(' · '))
   }
 
   const saveSupplier = (supplier: Supplier) => {
@@ -1638,7 +1649,7 @@ function SuppliersPage({ data, onAdd, onEdit, onDelete, onFeeCategory, onFeeChur
           return <div className="registry-row" key={s.id}>
             <div className="entity-icon"><Icon name="receipt"/></div>
             <div className="entity-name"><strong>{s.name}</strong>
-              <span>{church || 'Chiesa da scegliere'} · {voce || 'Nessuna voce'}{voce && s.keywords.trim() ? ` (solo se c'è: ${s.keywords})` : ''}</span>
+              <span>{s.match?.trim() ? `Solo per: ${s.match} · ` : ''}{church || 'Chiesa da scegliere'} · {voce || 'Nessuna voce'}</span>
             </div>
             <span className={cn('sector-badge', !n && 'muted')}>{n} {n === 1 ? 'movimento' : 'movimenti'}</span>
             <div className="row-actions"><button title="Modifica" onClick={() => onEdit(s)}><Icon name="edit" size={17}/></button><button title="Elimina" className="danger" onClick={() => onDelete(s)}><Icon name="trash" size={17}/></button></div>
@@ -1656,7 +1667,9 @@ function SupplierModal({ supplier, data, onClose, onSave }: {
   const [name, setName] = useState(supplier?.name || '')
   const [churchId, setChurchId] = useState(supplier?.churchId || '')
   const [categoryId, setCategoryId] = useState(supplier?.categoryId || '')
-  const [keywords, setKeywords] = useState(supplier?.keywords ?? '')
+  // "Voce only if the text contains…" is no longer shown; the value a rule already has (rents: "affitto, canone") is kept.
+  const keywords = supplier?.keywords ?? ''
+  const [match, setMatch] = useState(supplier?.match ?? '')
   return <div className="modal-backdrop" onMouseDown={e => e.target === e.currentTarget && onClose()}>
     <div className="modal small-modal">
       <div className="modal-header"><div><span>{supplier ? 'MODIFICA' : 'NUOVO FORNITORE'}</span><h2>{supplier ? 'Modifica fornitore' : 'Aggiungi fornitore'}</h2></div><button onClick={onClose}><Icon name="close"/></button></div>
@@ -1667,11 +1680,11 @@ function SupplierModal({ supplier, data, onClose, onSave }: {
           <option value="">Seleziona chiesa</option>{data.churches.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}</select></label>
         <label className="field"><span>Voce</span><select value={categoryId} onChange={e => setCategoryId(e.target.value)}>
           <option value="">Nessuna (solo la chiesa)</option>{categoryOptions(data)}</select></label>
-        <label className="field"><span>Metti la voce solo se la causale contiene</span><input value={keywords} onChange={e => setKeywords(e.target.value)} placeholder="Es. affitto, canone (vuoto = sempre)"/>
-          <small className="field-hint">Per gli altri pagamenti a questo fornitore viene messa solo la chiesa.</small></label>
+        <label className="field"><span>Applica solo se la causale contiene</span><input value={match} onChange={e => setMatch(e.target.value)} placeholder="Es. numero di contratto: 2931286 (vuoto = tutti i pagamenti)"/>
+          <small className="field-hint">Per fornitori con più contratti (es. Verisure): crea una regola per contratto, ognuna con il suo numero e la sua chiesa. I pagamenti senza questo testo non vengono toccati.</small></label>
       </div>
       <div className="modal-footer"><button className="secondary" onClick={onClose}>Annulla</button>
-        <button className="primary" disabled={!normalizeWords(name) || !churchId} onClick={() => onSave({ id: supplier?.id || uid(), name: name.trim(), churchId, categoryId, keywords: keywords.trim() })}>Salva</button></div>
+        <button className="primary" disabled={!normalizeWords(name) || !churchId} onClick={() => onSave({ id: supplier?.id || uid(), name: name.trim(), churchId, categoryId, keywords: keywords.trim(), match: match.trim() })}>Salva</button></div>
     </div>
   </div>
 }
