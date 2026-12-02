@@ -1,10 +1,11 @@
 import { ChangeEvent, DragEvent, Fragment, ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { HistoryEntry } from './merge'
+import { UtilityRow, isBillsCsv, isUtilitiesCsv, parseBillsCsv, parseUtilitiesCsv } from './bills'
 import { DriveStatus, useDriveSync } from './useDriveSync'
 import * as XLSX from 'xlsx'
 import {
-  PosAdjustment, PosTransaction, addDays, bankDateISO, formatISO, isPosMovement, isSplit, matchPosMovements,
-  mergePosTransactions, payoutDate, posSplit, repairPosLinks, round2,
+  PosAdjustment, PosTransaction, Utility, addDays, bankDateISO, billInfo, formatISO, isPosMovement, isSplit, labelBills,
+  matchBillMovements, matchPosMovements, mergePosTransactions, payoutDate, posSplit, repairPosLinks, round2,
 } from './pos'
 import { PIETA_LABEL, PietaRule, PietaStatus, SectorBalance as SectorBalanceRow, UNASSIGNED, monthRange, sectorBalances } from './balances'
 import {
@@ -41,7 +42,8 @@ type DataState = {
   groups: Group[]
   movements: Movement[]
   imports: ImportRecord[]
-  posTransactions: PosTransaction[]
+  posTransactions: PosTransaction[] // SumUp transactions and ESA utility bills (source: 'bill')
+  utilities: Utility[] // ESA meter code → church ("Utenze" page)
   suppliers: Supplier[]
   supplierFeeCategoryId: string // voce for every "Commissioni" row
   commissionsAllRows?: boolean // migration done: fee voce applies to all commissions (default IMPOSTE E TASSE)
@@ -169,6 +171,19 @@ function pietaRule(data: Pick<DataState, 'sectors' | 'categories' | 'pietaPercen
   return { percent: data.pietaPercent, sectorId, excludedSectorIds, categoryIds: pietaBaseCategories(data) }
 }
 
+/** ESA payments (electricity/gas bills) without a voce get SPESE · ENERGIA, GAS E ACQUA. */
+function applyBillVoce(movements: Movement[], categoryList: Entity[], groupsList: Group[]) {
+  const energia = findCategory(categoryList, groupsList, 'ENERGIA, GAS E ACQUA', 'SPESE')?.id
+  if (!energia) return movements
+  let changed = false
+  const next = movements.map(m => {
+    if (m.categoryId || !billInfo(m)) return m
+    changed = true
+    return { ...m, categoryId: energia }
+  })
+  return changed ? next : movements
+}
+
 /** [POS, DEPOSITI] voci of the ENTRATE group, for the automatic income voci. */
 const incomeVociIds = (categoryList: Entity[], groupsList: Group[]): [string, string] => [
   findCategory(categoryList, groupsList, 'POS', 'ENTRATE')?.id || '',
@@ -198,6 +213,7 @@ const initialData: DataState = {
   })),
   imports: [{ id: 'demo', name: '1016 - 10.26.xlsx', month: 'Ottobre 2026', count: 8, createdAt: 'Oggi, 09:42' }],
   posTransactions: [],
+  utilities: [],
   suppliers: presetSuppliers(churches, categories, groups),
   supplierFeeCategoryId: defaultFeeCategoryId(categories, groups),
   commissionsAllRows: true,
@@ -236,6 +252,7 @@ function Icon({ name, size = 18 }: { name: string; size?: number }) {
     wallet: <><path d="M4 7h14a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a1 1 0 0 1-1-1V7Z"/><path d="M4 7l11-3v3M16 13.5h.01"/></>,
     cloud: <path d="M7 18h10a4 4 0 0 0 .5-7.97A6 6 0 0 0 6 9.5 4.25 4.25 0 0 0 7 18Z"/>,
     clock: <><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></>,
+    bolt: <path d="M13 3 5 13.5h6L10 21l8-10.5h-6L13 3Z"/>,
     receipt: <><path d="M6 3h12v18l-3-2-3 2-3-2-3 2V3Z"/><path d="M9 8h6M9 12h6M9 16h3"/></>,
   }
   return <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden>{paths[name]}</svg>
@@ -390,6 +407,7 @@ function migrate(data: DataState): DataState {
     }),
     pietaFund: true,
     posTransactions: repairPosLinks(movements, withGroups.posTransactions || []),
+    utilities: withGroups.utilities || [],
   })
 }
 
@@ -438,7 +456,8 @@ function useStoredData() {
 
 function App() {
   const [data, setData, applyRemote, dirtyRef] = useStoredData()
-  const [page, setPage] = useState<'movements' | 'balances' | 'report' | 'churches' | 'categories' | 'suppliers' | 'sectors' | 'history'>('movements')
+  const [page, setPage] = useState<'movements' | 'balances' | 'report' | 'churches' | 'categories' | 'suppliers' | 'utilities' | 'sectors' | 'history'>('movements')
+  const [editingUtility, setEditingUtility] = useState<{ utility?: Utility; code?: string } | null>(null)
   const [openingOpen, setOpeningOpen] = useState(false)
   const [pietaOpen, setPietaOpen] = useState(false)
   const [editingSupplier, setEditingSupplier] = useState<{ supplier?: Supplier } | null>(null)
@@ -539,6 +558,46 @@ function App() {
     ].filter(Boolean).join(' · '))
   }
 
+  /** ESA bill file (electricity or gas): bills are stored, shown under their meter's church and matched to payments. */
+  const importBills = (incoming: PosTransaction[], fileName: string) => {
+    const merged = mergePosTransactions(data.posTransactions, incoming)
+    const labelled = labelBills(merged.transactions, data.utilities, data.churches)
+    const result = matchBillMovements(data.movements, labelled)
+    const movements = applyBillVoce(result.movements, data.categories, data.groups)
+    setData(d => ({ ...d, movements, posTransactions: result.transactions }))
+    setImportOpen(false)
+    const kind = incoming[0]?.kind === 'gas' ? 'gas' : 'luce'
+    const unknown = new Set(incoming.filter(b => !data.utilities.some(u => normalizeWords(u.code) === normalizeWords(b.code || ''))).map(b => b.code)).size
+    notify([
+      `${merged.added} fatture ${kind} importate${fileName ? ` da “${fileName}”` : ''}`,
+      merged.skipped && `${merged.skipped} già presenti`,
+      result.matched && `${result.matched} pagamenti ESA ripartiti`,
+      result.mismatched && `${result.mismatched} con totale diverso`,
+      unknown && `${unknown} codici utenza da assegnare (pagina Utenze)`,
+    ].filter(Boolean).join(' · '))
+  }
+
+  /** "Codici utenze" table: meter code → church (by name). */
+  const importUtilities = (rows: UtilityRow[]) => {
+    let unknownChurch = 0
+    const byCode = new Map(data.utilities.map(u => [normalizeWords(u.code), u]))
+    for (const row of rows) {
+      const church = data.churches.find(c => normalizeWords(c.name) === normalizeWords(row.church))
+      if (!church && row.church) unknownChurch++
+      const old = byCode.get(normalizeWords(row.code))
+      byCode.set(normalizeWords(row.code), { id: old?.id || `ut-${row.code}`, code: row.code, name: row.name || old?.name || '', churchId: church?.id || old?.churchId || '' })
+    }
+    saveUtilities([...byCode.values()], `${rows.length} codici utenza importati${unknownChurch ? ` · ${unknownChurch} con chiesa non trovata` : ''}`)
+    setImportOpen(false)
+  }
+
+  const saveUtilities = (utilities: Utility[], message: string) => {
+    const labelled = labelBills(data.posTransactions, utilities, data.churches)
+    const result = matchBillMovements(data.movements, labelled)
+    setData(d => ({ ...d, utilities, posTransactions: result.transactions, movements: applyBillVoce(result.movements, d.categories, d.groups) }))
+    notify(message)
+  }
+
   /** Saves the POS side of a credit chosen by hand; the bank movement itself is not touched. */
   const savePosAdjust = (movementId: string, txIds: string[], adjustments: PosAdjustment[]) => {
     setData(d => {
@@ -548,7 +607,7 @@ function App() {
       return { ...d, movements, posTransactions: repairPosLinks(movements, d.posTransactions) }
     })
     setAdjusting(null)
-    notify(txIds.length || adjustments.length ? 'Ripartizione POS salvata' : 'Abbinamento POS annullato')
+    notify(txIds.length || adjustments.length ? 'Ripartizione salvata' : 'Abbinamento annullato')
   }
 
   /** Saves supplier rules and the commission voce/church, then fills existing movements that are still empty. */
@@ -669,6 +728,7 @@ function App() {
     { id: 'churches', label: 'Chiese', icon: 'church' },
     { id: 'categories', label: 'Voci contabili', icon: 'tags' },
     { id: 'suppliers', label: 'Fornitori', icon: 'receipt' },
+    { id: 'utilities', label: 'Utenze', icon: 'bolt' },
     { id: 'sectors', label: 'Settori', icon: 'layers' },
     { id: 'history', label: 'Storico', icon: 'clock' },
   ] as const
@@ -747,7 +807,9 @@ function App() {
                 const complete = isMovementComplete(m, lookup, restrictCategories)
                 const split = isSplit(m) ? posSplit(m, lookup.txById, data.churches) : null
                 const missingChurches = split ? split.parts.filter(p => !p.churchId).length : 0
-                const canAdjustPos = isPosMovement(m) || Boolean(split)
+                const bill = billInfo(m) // ESA electricity/gas payment, split over its bills
+                const canAdjustPos = isPosMovement(m) || Boolean(bill) || Boolean(split)
+                const splitName = bill ? 'Ripartizione fatture' : 'Ripartizione POS'
                 const misread = looksMisread(m.amount)
                 const supplier = expanded.has(m.id) ? matchSupplier(m, data.suppliers) : undefined
                 const fits = (c: Entity) => !restrictCategories || isCategoryEligible(c, data.groups, m.direction)
@@ -774,7 +836,7 @@ function App() {
                           return [churchParts && `${churchParts} ${churchParts === 1 ? 'chiesa' : 'chiese'}`,
                             adjustmentParts && `${adjustmentParts} ${adjustmentParts === 1 ? 'rettifica' : 'rettifiche'}`].filter(Boolean).join(' + ')
                         })()}</strong>
-                        <span>{split.difference !== 0 ? `Differenza ${euro.format(split.difference)}` : missingChurches ? `${missingChurches} da assegnare` : 'Ripartizione POS'}</span>
+                        <span>{split.difference !== 0 ? `Differenza ${euro.format(split.difference)}` : missingChurches ? `${missingChurches} da assegnare` : splitName}</span>
                       </button>
                     : <select className={cn('row-select', !m.churchId && 'empty')} value={m.churchId} onChange={e => chooseChurch(m, e.target.value)}><option value="">Seleziona chiesa</option>{data.churches.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}</select>}</td>
                   <td><select className={cn('row-select', !categoryIsEligible && 'empty')} value={categoryIsEligible ? m.categoryId : ''} onChange={e => updateMovement(m.id, { categoryId: e.target.value })}>
@@ -812,8 +874,8 @@ function App() {
                     {misread && <p className="pos-note warn">Questo importo è stato letto male da una versione precedente (es. 1.768,77 € letto come 1,77 €). Elimina la riga e reimporta l'estratto.</p>}
                     {canAdjustPos && <div className="pos-split">
                       <div className="pos-split-head">
-                        <strong>Ripartizione POS</strong>
-                        <button type="button" className={split && split.difference === 0 ? 'secondary' : 'primary'} onClick={() => setAdjusting(m.id)}>Aggiusta POS</button>
+                        <strong>{splitName}{bill && ` · ${bill.kind} · scadenze ${bill.dueDates.map(formatISO).join(', ')}`}</strong>
+                        <button type="button" className={split && split.difference === 0 ? 'secondary' : 'primary'} onClick={() => setAdjusting(m.id)}>{bill ? 'Aggiusta fatture' : 'Aggiusta POS'}</button>
                       </div>
                       {split ? <>
                         <table className="pos-table"><tbody>
@@ -823,8 +885,8 @@ function App() {
                                 <option value="">Seleziona chiesa</option>{data.churches.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
                               </select>
                               <small>{part.adjustment ? part.label : [
-                                normalizeText(part.label) !== normalizeText(data.churches.find(c => c.id === part.churchId)?.name || '') && `Nel file POS: ${part.label}`,
-                                `${part.count} ${part.count === 1 ? 'transazione' : 'transazioni'}`,
+                                normalizeText(part.label) !== normalizeText(data.churches.find(c => c.id === part.churchId)?.name || '') && (bill ? `Codice utenza: ${part.label}` : `Nel file POS: ${part.label}`),
+                                bill ? `${part.count} ${part.count === 1 ? 'fattura' : 'fatture'}` : `${part.count} ${part.count === 1 ? 'transazione' : 'transazioni'}`,
                                 !part.churchId && 'chiesa non trovata',
                               ].filter(Boolean).join(' · ')}</small>
                             </td>
@@ -832,13 +894,15 @@ function App() {
                           </tr>)}
                         </tbody></table>
                         <div className="pos-totals">
-                          <span>Accredito estratto <b>{euro.format(m.amount)}</b></span>
-                          <span>POS <b>{euro.format(split.total)}</b></span>
+                          <span>{bill ? 'Pagamento estratto' : 'Accredito estratto'} <b>{euro.format(m.amount)}</b></span>
+                          <span>{bill ? 'Fatture' : 'POS'} <b>{euro.format(split.total)}</b></span>
                           <span className={split.difference === 0 ? 'ok' : 'warn'}>Differenza <b>{euro.format(split.difference)}</b></span>
                         </div>
                       </> : <p className="pos-note">{data.posTransactions.length
-                        ? `Nessuna transazione POS abbinata${payoutDate(m) ? ` per il pagamento del ${formatISO(payoutDate(m))}` : ''}. Usa “Aggiusta POS” per sceglierle.`
-                        : 'Importa il file POS (foglio “Transazioni”) per ripartire questo accredito per chiesa.'}</p>}
+                        ? bill ? `Nessuna fattura ${bill.kind} con scadenza ${bill.dueDates.map(formatISO).join(' o ')}. Importa il file delle fatture ESA di quel mese, oppure usa “Aggiusta fatture”.`
+                          : `Nessuna transazione POS abbinata${payoutDate(m) ? ` per il pagamento del ${formatISO(payoutDate(m))}` : ''}. Usa “Aggiusta POS” per sceglierle.`
+                        : bill ? 'Importa il file delle fatture ESA (CSV) per ripartire questo pagamento per chiesa.'
+                          : 'Importa il file POS (foglio “Transazioni”) per ripartire questo accredito per chiesa.'}</p>}
                     </div>}
                   </div>
                 </td></tr>}
@@ -852,6 +916,14 @@ function App() {
       </> : page === 'balances' ? <BalancesPage data={data} lookup={lookup} onOpening={() => setOpeningOpen(true)} onPieta={() => setPietaOpen(true)}/>
       : page === 'report' ? <ReportPage data={data} lookup={lookup} onPieta={() => setPietaOpen(true)}/>
       : page === 'history' ? <HistoryPage history={drive.history} connected={drive.connected} onConnect={() => setDriveOpen(true)}/>
+      : page === 'utilities' ? <UtilitiesPage data={data}
+        onAdd={code => setEditingUtility({ code })}
+        onEdit={utility => setEditingUtility({ utility })}
+        onDelete={utility => {
+          if (!window.confirm(`Eliminare il codice utenza “${utility.code}”? Le sue fatture resteranno senza chiesa.`)) return
+          saveUtilities(data.utilities.filter(u => u.id !== utility.id), 'Codice utenza eliminato')
+        }}
+        onImport={() => setImportOpen(true)}/>
       : page === 'suppliers' ? <SuppliersPage data={data}
         onAdd={() => setEditingSupplier({})}
         onEdit={supplier => setEditingSupplier({ supplier })}
@@ -869,11 +941,14 @@ function App() {
       : <RegistryPage type={page} data={data} lookup={lookup} onAdd={() => setEditing({ type: page })} onEdit={entity => setEditing({ type: page, entity })} onDelete={entity => deleteEntity(page, entity)}/>}
     </main>
 
-    {importOpen && <ImportModal onClose={() => setImportOpen(false)} onImportPos={importPos} onImport={(movements, record) => {
+    {importOpen && <ImportModal onClose={() => setImportOpen(false)} onImportPos={importPos} onImportBills={importBills} onImportUtilities={importUtilities} onImport={(movements, record) => {
       const kept = data.movements.filter(m => m.importId !== 'demo')
       const merged = mergeImported(kept, movements)
-      const pos = matchPosMovements(merged.added, data.posTransactions)
-      const carded = applyCardRules(pos.movements, data.churches)
+      const sumup = matchPosMovements(merged.added, data.posTransactions)
+      // ESA payments are split over their bills before supplier rules run (rules skip split payments).
+      const esa = matchBillMovements(sumup.movements, sumup.transactions)
+      const pos = { ...esa, matched: sumup.matched, mismatched: sumup.mismatched }
+      const carded = applyCardRules(applyBillVoce(esa.movements, data.categories, data.groups), data.churches)
       const assigned = carded.assigned
       const supplied = applySupplierRules(carded.movements, data.suppliers, data.supplierFeeCategoryId, data.feeChurchId)
       const income = applyIncomeVoci(supplied.movements, ...incomeVociIds(data.categories, data.groups))
@@ -897,6 +972,8 @@ function App() {
         filled && `${filled} compilati in automatico`,
         pos.matched && `${pos.matched} accrediti POS ripartiti`,
         pos.mismatched && `${pos.mismatched} POS con totale diverso`,
+        esa.matched && `${esa.matched} pagamenti ESA ripartiti`,
+        esa.mismatched && `${esa.mismatched} ESA con totale diverso`,
       ].filter(Boolean).join(' · '))
     }}/>}
     {adjusting && (() => {
@@ -916,6 +993,13 @@ function App() {
       setOpeningOpen(false)
       notify('Saldi di apertura salvati')
     }}/>}
+    {editingUtility && <UtilityModal utility={editingUtility.utility} initialCode={editingUtility.code} data={data}
+      onClose={() => setEditingUtility(null)}
+      onSave={utility => {
+        const exists = data.utilities.some(u => u.id === utility.id)
+        saveUtilities(exists ? data.utilities.map(u => u.id === utility.id ? utility : u) : [...data.utilities, utility], exists ? 'Utenza aggiornata' : 'Utenza aggiunta')
+        setEditingUtility(null)
+      }}/>}
     {editingSupplier && <SupplierModal supplier={editingSupplier.supplier} data={data}
       onClose={() => setEditingSupplier(null)} onSave={saveSupplier}/>}
     {editingGroup && <GroupModal group={editingGroup.group} onClose={() => setEditingGroup(null)} onSave={saveGroup}/>}
@@ -1661,6 +1745,75 @@ function SuppliersPage({ data, onAdd, onEdit, onDelete, onFeeCategory, onFeeChur
   </>
 }
 
+/** ESA meter codes → church. Bills are split by these when their payment is matched. */
+function UtilitiesPage({ data, onAdd, onEdit, onDelete, onImport }: {
+  data: DataState; onAdd: (code?: string) => void; onEdit: (u: Utility) => void; onDelete: (u: Utility) => void; onImport: () => void
+}) {
+  const [query, setQuery] = useState('')
+  const q = normalizeWords(query)
+  const bills = data.posTransactions.filter(t => t.source === 'bill')
+  const billCount = (code: string) => bills.filter(b => normalizeWords(b.code || '') === normalizeWords(code)).length
+  const known = new Set(data.utilities.map(u => normalizeWords(u.code)))
+  const unknownCodes = [...new Set(bills.map(b => b.code || '').filter(c => c && !known.has(normalizeWords(c))))].sort()
+  const churchName = (id: string) => data.churches.find(c => c.id === id)?.name || ''
+  const items = data.utilities
+    .filter(u => !q || normalizeWords(`${u.code} ${u.name} ${churchName(u.churchId)}`).includes(q))
+    .sort((a, b) => a.code.localeCompare(b.code))
+  return <>
+    <section className="page-heading registry-heading">
+      <div><p className="eyebrow">AUTOMATISMI</p><h1>Utenze luce e gas</h1><p>Ogni codice utenza ESA appartiene a una chiesa: le fatture di ogni mese vengono ripartite così quando arriva il pagamento.</p></div>
+      <div className="heading-actions">
+        <button className="secondary" onClick={onImport}><Icon name="upload" size={16}/>Importa codici o fatture</button>
+        <button className="primary" onClick={() => onAdd()}><Icon name="plus" size={16}/>Aggiungi utenza</button>
+      </div>
+    </section>
+    <section className="registry-card">
+      {unknownCodes.length > 0 && <div className="balance-note warn">
+        Codici nelle fatture senza chiesa: {unknownCodes.map(code => <button key={code} type="button" className="link-button inline" onClick={() => onAdd(code)}>{code}</button>)}
+      </div>}
+      <div className="registry-tools">
+        <div className="search"><Icon name="search" size={17}/><input value={query} onChange={e => setQuery(e.target.value)} placeholder="Cerca codice, utenza o chiesa..."/></div>
+        <span>{data.utilities.length} codici · {bills.length} fatture importate</span>
+      </div>
+      <div className="registry-list">
+        {items.map(u => {
+          const n = billCount(u.code)
+          return <div className="registry-row" key={u.id}>
+            <div className="entity-icon"><Icon name="bolt"/></div>
+            <div className="entity-name"><strong>{u.code}{u.name && ` · ${u.name}`}</strong><span>{churchName(u.churchId) || 'Chiesa da scegliere'}</span></div>
+            <span className={cn('sector-badge', !n && 'muted')}>{n} {n === 1 ? 'fattura' : 'fatture'}</span>
+            <div className="row-actions"><button title="Modifica" onClick={() => onEdit(u)}><Icon name="edit" size={17}/></button><button title="Elimina" className="danger" onClick={() => onDelete(u)}><Icon name="trash" size={17}/></button></div>
+          </div>
+        })}
+        {!items.length && <div className="empty-state"><Icon name="bolt" size={28}/><strong>Nessuna utenza</strong><span>Importa il file “Codici utenze” con il pulsante in alto.</span></div>}
+      </div>
+    </section>
+  </>
+}
+
+function UtilityModal({ utility, initialCode, data, onClose, onSave }: {
+  utility?: Utility; initialCode?: string; data: DataState; onClose: () => void; onSave: (u: Utility) => void
+}) {
+  const [code, setCode] = useState(utility?.code || initialCode || '')
+  const [name, setName] = useState(utility?.name || '')
+  const [churchId, setChurchId] = useState(utility?.churchId || '')
+  const duplicate = data.utilities.some(u => u.id !== utility?.id && normalizeWords(u.code) === normalizeWords(code))
+  return <div className="modal-backdrop" onMouseDown={e => e.target === e.currentTarget && onClose()}>
+    <div className="modal small-modal">
+      <div className="modal-header"><div><span>{utility ? 'MODIFICA' : 'NUOVA UTENZA'}</span><h2>{utility ? 'Modifica utenza' : 'Aggiungi utenza'}</h2></div><button onClick={onClose}><Icon name="close"/></button></div>
+      <div className="modal-body">
+        <label className="field"><span>Codice utenza</span><input autoFocus value={code} onChange={e => setCode(e.target.value)} placeholder="Es. E2092292"/>
+          {duplicate && <small className="field-hint error">Questo codice esiste già.</small>}</label>
+        <label className="field"><span>Cosa è</span><input value={name} onChange={e => setName(e.target.value)} placeholder="Es. Luce Torino"/></label>
+        <label className="field"><span>Chiesa</span><select value={churchId} onChange={e => setChurchId(e.target.value)}>
+          <option value="">Seleziona chiesa</option>{data.churches.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}</select></label>
+      </div>
+      <div className="modal-footer"><button className="secondary" onClick={onClose}>Annulla</button>
+        <button className="primary" disabled={!code.trim() || !churchId || duplicate} onClick={() => onSave({ id: utility?.id || `ut-${code.trim()}`, code: code.trim(), name: name.trim(), churchId })}>Salva</button></div>
+    </div>
+  </div>
+}
+
 function SupplierModal({ supplier, data, onClose, onSave }: {
   supplier?: Supplier; data: DataState; onClose: () => void; onSave: (s: Supplier) => void
 }) {
@@ -1747,14 +1900,19 @@ function PosAdjustModal({ movement, data, lookup, onClose, onSave }: {
   const [selected, setSelected] = useState<Set<string>>(() => new Set(movement.posTxIds || []))
   const [adjustments, setAdjustments] = useState<Array<PosAdjustment & { text: string }>>(() =>
     (movement.posAdjustments || []).map(a => ({ ...a, text: String(a.amount).replace('.', ',') })))
+  // ESA payments list bills (by due date) of their type; SumUp credits list POS transactions (by payout day).
+  const bill = billInfo(movement)
+  const sameSource = (tx: PosTransaction) => bill ? tx.source === 'bill' && tx.kind === bill.kind : tx.source !== 'bill'
   const firstLinked = (movement.posTxIds || []).map(id => lookup.txById.get(id)?.payDate).find(Boolean)
-  const center = payoutDate(movement) || firstLinked || bankDateISO(movement.date)
+  const center = bill?.dueDates[0] || payoutDate(movement) || firstLinked || bankDateISO(movement.date)
   const [range, setRange] = useState(3)
   const centerRef = useRef<HTMLElement>(null)
   // Open on this credit's payout day rather than on the oldest day shown.
   useEffect(() => { centerRef.current?.scrollIntoView({ block: 'start' }) }, [])
-  const days = center ? Array.from({ length: range * 2 + 1 }, (_, i) => addDays(center, i - range)) : []
-  const visible = data.posTransactions.filter(tx => days.includes(tx.payDate) || selected.has(tx.id))
+  const days = center ? [...Array.from({ length: range * 2 + 1 }, (_, i) => addDays(center, i - range)), ...(bill?.dueDates || [])] : []
+  const visible = data.posTransactions.filter(tx => (sameSource(tx) && days.includes(tx.payDate)) || selected.has(tx.id))
+  const isDue = (day: string) => bill ? bill.dueDates.includes(day) : day === center
+  const unit = bill ? ['fattura', 'fatture'] : ['transazione', 'transazioni']
   const byDay = new Map<string, PosTransaction[]>()
   for (const tx of visible) byDay.set(tx.payDate, [...(byDay.get(tx.payDate) || []), tx])
   const dayList = [...byDay.keys()].sort()
@@ -1778,12 +1936,12 @@ function PosAdjustModal({ movement, data, lookup, onClose, onSave }: {
 
   return <div className="modal-backdrop" onMouseDown={e => e.target === e.currentTarget && onClose()}>
     <div className="modal pos-modal">
-      <div className="modal-header"><div><span>RIPARTIZIONE POS</span><h2>Aggiusta POS</h2>
-        <p>{movement.date} · {movement.description}{payoutDate(movement) && ` · pagamento del ${formatISO(payoutDate(movement))}`}</p></div>
+      <div className="modal-header"><div><span>{bill ? 'RIPARTIZIONE FATTURE' : 'RIPARTIZIONE POS'}</span><h2>{bill ? `Aggiusta fatture ${bill.kind}` : 'Aggiusta POS'}</h2>
+        <p>{movement.date} · {movement.description}{bill ? ` · scadenze ${bill.dueDates.map(formatISO).join(', ')}` : payoutDate(movement) && ` · pagamento del ${formatISO(payoutDate(movement))}`}</p></div>
         <button onClick={onClose}><Icon name="close"/></button></div>
       <div className="modal-body pos-modal-body">
-        <p className="pos-note">L'importo dell'estratto non si modifica: scegli quali transazioni del file POS compongono questo accredito e, se serve, aggiungi una rettifica.</p>
-        {!data.posTransactions.length && <div className="error-box">Nessun file POS importato. Importa il file con il foglio “Transazioni”.</div>}
+        <p className="pos-note">L'importo dell'estratto non si modifica: scegli quali {bill ? 'fatture ESA' : 'transazioni del file POS'} compongono questo {bill ? 'pagamento' : 'accredito'} e, se serve, aggiungi una rettifica.</p>
+        {!data.posTransactions.some(sameSource) && <div className="error-box">{bill ? 'Nessuna fattura ESA importata. Importa il file CSV delle fatture.' : 'Nessun file POS importato. Importa il file con il foglio “Transazioni”.'}</div>}
         {dayList.map(day => {
           const txs = byDay.get(day) || []
           const available = txs.filter(tx => !takenBy(tx))
@@ -1792,14 +1950,16 @@ function PosAdjustModal({ movement, data, lookup, onClose, onSave }: {
           return <section className="pos-day" key={day} ref={day === center ? centerRef : undefined}>
             <label className="pos-day-head">
               <input type="checkbox" checked={allOn} disabled={!available.length} onChange={e => toggle(available.map(tx => tx.id), e.target.checked)}/>
-              <strong>Pagamento del {formatISO(day)}{day === center && ' · pagamento di questo accredito'}</strong>
-              <span>{txs.length} transazioni · {euro.format(daySum)}</span>
+              <strong>{bill ? 'Scadenza' : 'Pagamento'} del {formatISO(day)}{isDue(day) && (bill ? ' · indicata nel pagamento' : ' · pagamento di questo accredito')}</strong>
+              <span>{txs.length} {txs.length === 1 ? unit[0] : unit[1]} · {euro.format(daySum)}</span>
             </label>
             {txs.map(tx => {
               const other = takenBy(tx)
               return <label key={tx.id} className={cn('pos-tx', !!other && 'taken')}>
                 <input type="checkbox" checked={selected.has(tx.id)} disabled={!!other} onChange={e => toggle([tx.id], e.target.checked)}/>
-                <span className="pos-tx-name">{tx.comune || 'Senza comune'}<small>{formatISO(tx.date)} · {tx.id}{tx.description && ` · ${tx.description}`}{other && ` · già nell'accredito del ${other.date} (${euro.format(other.amount)})`}</small></span>
+                <span className="pos-tx-name">{tx.comune || 'Senza comune'}<small>{tx.source === 'bill'
+                  ? `${tx.code}${data.utilities.find(u => normalizeWords(u.code) === normalizeWords(tx.code || ''))?.name ? ` · ${data.utilities.find(u => normalizeWords(u.code) === normalizeWords(tx.code || ''))?.name}` : ''} · ${tx.description}`
+                  : `${formatISO(tx.date)} · ${tx.id}${tx.description ? ` · ${tx.description}` : ''}`}{other && ` · già nel movimento del ${other.date} (${euro.format(other.amount)})`}</small></span>
                 <span className="pos-amount">{euro.format(tx.net)}</span>
               </label>
             })}
@@ -1823,8 +1983,8 @@ function PosAdjustModal({ movement, data, lookup, onClose, onSave }: {
         </section>
       </div>
       <div className="pos-summary">
-        <span>Accredito estratto <b>{euro.format(movement.amount)}</b></span>
-        <span>Transazioni <b>{euro.format(selectedTotal)}</b></span>
+        <span>{bill ? 'Pagamento estratto' : 'Accredito estratto'} <b>{euro.format(movement.amount)}</b></span>
+        <span>{bill ? 'Fatture' : 'Transazioni'} <b>{euro.format(selectedTotal)}</b></span>
         <span>Rettifiche <b>{euro.format(adjustmentTotal)}</b></span>
         <span className={difference === 0 ? 'ok' : 'warn'}>Differenza <b>{euro.format(difference)}</b></span>
       </div>
@@ -1890,8 +2050,9 @@ function readPosWorkbook(workbook: XLSX.WorkBook): PosTransaction[] | null {
   return out
 }
 
-function ImportModal({ onClose, onImport, onImportPos }: {
+function ImportModal({ onClose, onImport, onImportPos, onImportBills, onImportUtilities }: {
   onClose: () => void; onImport: (m: Movement[], r: ImportRecord) => void; onImportPos: (tx: PosTransaction[]) => void
+  onImportBills: (bills: PosTransaction[], fileName: string) => void; onImportUtilities: (rows: UtilityRow[]) => void
 }) {
   const input = useRef<HTMLInputElement>(null)
   const [file, setFile] = useState<File | null>(null)
@@ -1908,6 +2069,22 @@ function ImportModal({ onClose, onImport, onImportPos }: {
     if (!file) return
     setLoading(true)
     try {
+      // ESA CSV files: monthly bills ("Numero Fattura;Codice Utenza;…") or the meter-code table ("Codice Utenza,…,Chiesa…").
+      if (/\.csv$/i.test(file.name)) {
+        const text = await file.text()
+        if (isBillsCsv(text)) {
+          const bills = parseBillsCsv(text, file.name)
+          if (!bills.length) throw new Error('Nessuna fattura valida nel file.')
+          onImportBills(bills, file.name)
+          return
+        }
+        if (isUtilitiesCsv(text)) {
+          const rows = parseUtilitiesCsv(text)
+          if (!rows.length) throw new Error('Nessun codice utenza nel file.')
+          onImportUtilities(rows)
+          return
+        }
+      }
       const workbook = XLSX.read(await file.arrayBuffer(), { type: 'array', cellDates: false })
       const pos = readPosWorkbook(workbook)
       if (pos) { onImportPos(pos); return }
@@ -1948,7 +2125,7 @@ function ImportModal({ onClose, onImport, onImportPos }: {
           {file ? <><div className="upload-icon success"><Icon name="file" size={25}/></div><strong>{file.name}</strong><span>{(file.size / 1024).toFixed(0)} KB · Pronto per l’importazione</span><small>Clicca per sostituire il file</small></>
             : <><div className="upload-icon"><Icon name="upload" size={25}/></div><strong>Trascina qui il tuo estratto</strong><span>oppure clicca per selezionare un file</span><small>Formati supportati: XLSX, XLS e CSV</small></>}
         </div>
-        <div className="info-box"><Icon name="check" size={17}/><div><strong>Formato riconosciuto automaticamente</strong><span>Estratto conto: colonne Data Contabile, Dare, Avere e descrizioni. File POS: foglio “Transazioni”, usato per ripartire gli accrediti SumUp per chiesa.</span></div></div>
+        <div className="info-box"><Icon name="check" size={17}/><div><strong>Formato riconosciuto automaticamente</strong><span>Estratto conto: colonne Data Contabile, Dare, Avere e descrizioni. File POS: foglio “Transazioni”, usato per ripartire gli accrediti SumUp per chiesa. Fatture ESA luce/gas (CSV “Numero Fattura;Codice Utenza;…”) e tabella “Codici utenze”.</span></div></div>
         {error && <div className="error-box">{error}</div>}
       </div>
       <div className="modal-footer"><button className="secondary" onClick={onClose}>Annulla</button><button className="primary" disabled={!file || loading} onClick={parse}>{loading ? 'Lettura in corso…' : 'Importa movimenti'}<Icon name="chevron" size={16}/></button></div>

@@ -12,6 +12,11 @@ export type PosTransaction = {
   net: number
   description: string
   movementId?: string // bank credit this transaction is matched to
+  // Utility bills (ESA electricity/gas) are kept in the same list so payments split the same way:
+  // payDate = due date, comune = church of the meter code (or the code itself if not assigned yet).
+  source?: 'pos' | 'bill'
+  kind?: 'luce' | 'gas'
+  code?: string // meter code ("Codice Utenza")
 }
 
 export type PosAdjustment = { id: string; churchId: string; amount: number; note: string }
@@ -109,7 +114,7 @@ export function matchPosMovements<M extends PosMovement>(movements: M[], transac
   const owner = new Map<string, string>()
   for (const tx of transactions) if (tx.movementId) owner.set(tx.id, tx.movementId)
   const freeByDay = new Map<string, PosTransaction[]>()
-  for (const tx of transactions) if (!tx.movementId) freeByDay.set(tx.payDate, [...(freeByDay.get(tx.payDate) || []), tx])
+  for (const tx of transactions) if (!tx.movementId && tx.source !== 'bill') freeByDay.set(tx.payDate, [...(freeByDay.get(tx.payDate) || []), tx])
   const free = (day: string) => (freeByDay.get(day) || []).filter(tx => !owner.has(tx.id))
   const sum = (txs: PosTransaction[]) => round2(txs.reduce((s, tx) => s + tx.net, 0))
   const fits = (txs: PosTransaction[], amount: number) => txs.length > 0 && Math.abs(sum(txs) - amount) < 0.005
@@ -151,6 +156,73 @@ export function matchPosMovements<M extends PosMovement>(movements: M[], transac
     transactions: transactions.map(tx => owner.has(tx.id) && !tx.movementId ? { ...tx, movementId: owner.get(tx.id) } : tx),
     matched, mismatched,
   }
+}
+
+// ---------- Utility bills (ESA) ----------
+
+/**
+ * An ESA payment: "… A SALDO FATTURE LUCE CON SCADENZA 08-10-2026 E 21-10-2026". The bank wraps lines mid-word,
+ * so spaces are ignored. Returns the bill type and every due date listed, or null.
+ */
+export function billInfo(m: PosMovement): { kind: 'luce' | 'gas'; dueDates: string[] } | null {
+  if (m.direction !== 'out') return null
+  const text = `${m.description} ${m.detail}`.toUpperCase().replace(/\s+/g, '')
+  const found = text.match(/FATTURE(LUCE|GAS)CONSCADENZA((?:\d{2}-\d{2}-\d{4}(?:E|,)?)+)/)
+  if (!found) return null
+  const dueDates = [...found[2].matchAll(/(\d{2})-(\d{2})-(\d{4})/g)].map(d => `${d[3]}-${d[2]}-${d[1]}`)
+  return dueDates.length ? { kind: found[1] === 'LUCE' ? 'luce' : 'gas', dueDates } : null
+}
+
+export const isBillMovement = (m: PosMovement) => Boolean(billInfo(m))
+
+/**
+ * Links ESA payments to the bills of their type and due dates. All free bills of those due dates are taken;
+ * when the total matches the payment it is complete, otherwise the difference stays visible (e.g. a due date
+ * whose bill file was not imported yet: importing it later completes the payment by itself).
+ * Skips payments adjusted by hand or given a single church.
+ */
+export function matchBillMovements<M extends PosMovement>(movements: M[], transactions: PosTransaction[]) {
+  const owner = new Map<string, string>()
+  for (const tx of transactions) if (tx.movementId) owner.set(tx.id, tx.movementId)
+  const byId = new Map(transactions.map(tx => [tx.id, tx]))
+  let matched = 0
+  let mismatched = 0
+  const linked = new Map<string, string[]>()
+  for (const m of movements) {
+    const info = billInfo(m)
+    if (!info || m.posManual || m.churchId) continue
+    const current = m.posTxIds || []
+    const extra = transactions.filter(tx => tx.source === 'bill' && tx.kind === info.kind && !owner.has(tx.id) && info.dueDates.includes(tx.payDate))
+    if (!extra.length) continue
+    const ids = [...current, ...extra.map(tx => tx.id)]
+    for (const tx of extra) owner.set(tx.id, m.id)
+    linked.set(m.id, ids)
+    const total = round2(ids.reduce((s, id) => s + (byId.get(id)?.net || 0), 0))
+    if (Math.abs(total - m.amount) < 0.005) matched++; else mismatched++
+  }
+  if (!linked.size) return { movements, transactions, matched, mismatched }
+  return {
+    movements: movements.map(m => linked.has(m.id) ? { ...m, posTxIds: linked.get(m.id) } : m),
+    transactions: transactions.map(tx => owner.has(tx.id) && !tx.movementId ? { ...tx, movementId: owner.get(tx.id) } : tx),
+    matched, mismatched,
+  }
+}
+
+/** Utility meter codes → church, managed in the "Utenze" page. */
+export type Utility = { id: string; code: string; name: string; churchId: string }
+
+/** Shows each bill under its meter's church name (so splits group by church); unknown codes keep the code. */
+export function labelBills(transactions: PosTransaction[], utilities: Utility[], churches: { id: string; name: string }[]) {
+  const churchOf = new Map(utilities.map(u => [normalizeName(u.code), churches.find(c => c.id === u.churchId)?.name || '']))
+  let changed = false
+  const next = transactions.map(tx => {
+    if (tx.source !== 'bill' || !tx.code) return tx
+    const comune = churchOf.get(normalizeName(tx.code)) || tx.code
+    if (comune === tx.comune) return tx
+    changed = true
+    return { ...tx, comune }
+  })
+  return changed ? next : transactions
 }
 
 /** Keeps the two sides consistent: a transaction points to a credit only if that credit lists it. */

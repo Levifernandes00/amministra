@@ -6,7 +6,7 @@ type Item = { id: string } & Record<string, unknown>
 type Doc = Record<string, unknown>
 
 /** Lists merged element by element. Everything else in the data is a single setting merged as a whole. */
-export const COLLECTIONS = ['churches', 'sectors', 'categories', 'groups', 'movements', 'imports', 'posTransactions', 'suppliers'] as const
+export const COLLECTIONS = ['churches', 'sectors', 'categories', 'groups', 'movements', 'imports', 'posTransactions', 'suppliers', 'utilities'] as const
 
 const same = (a: unknown, b: unknown) => a === b || JSON.stringify(a) === JSON.stringify(b)
 
@@ -92,6 +92,7 @@ export type HistoryDoc = Doc & {
   churches: Named[]; sectors: Named[]; categories: Array<Named & { groupId?: string }>; groups: Named[]
   movements: HistoryMovement[]; imports: Array<Named & { count?: number }>; posTransactions: Item[]
   suppliers: Named[]
+  utilities?: Array<Named & { code?: string }>
 }
 
 /** Up to this many single-movement changes in one save are listed one by one; more become one summary line. */
@@ -145,16 +146,19 @@ export function describeChanges(before: HistoryDoc, after: HistoryDoc, user: str
     for (const { m, parts } of changed) lines.push({ text: `Movimento ${label(m)}: ${parts.join(', ')}`, movementIds: [m.id] })
   }
 
-  // POS transactions are only ever added by importing the POS file.
+  // POS transactions and ESA bills are only ever added by importing their files.
   const posBefore = new Set(before.posTransactions.map(t => t.id))
-  const posAdded = after.posTransactions.filter(t => !posBefore.has(t.id)).length
+  const newTx = after.posTransactions.filter(t => !posBefore.has(t.id))
+  const posAdded = newTx.filter(t => t.source !== 'bill').length
+  const billsAdded = newTx.length - posAdded
   if (posAdded) lines.push({ text: `Importate ${posAdded} transazioni POS` })
+  if (billsAdded) lines.push({ text: `Importate ${billsAdded} fatture ESA (luce/gas)` })
 
   // Registries: added / removed / renamed.
-  const registries: Array<[keyof HistoryDoc, string]> = [['churches', 'Chiesa'], ['sectors', 'Settore'], ['categories', 'Voce'], ['groups', 'Gruppo'], ['suppliers', 'Fornitore']]
+  const registries: Array<[keyof HistoryDoc, string]> = [['churches', 'Chiesa'], ['sectors', 'Settore'], ['categories', 'Voce'], ['groups', 'Gruppo'], ['suppliers', 'Fornitore'], ['utilities', 'Utenza']]
   for (const [key, noun] of registries) {
-    const b = before[key] as Named[]
-    const a = after[key] as Named[]
+    const b = (before[key] as Named[] | undefined) || []
+    const a = (after[key] as Named[] | undefined) || []
     const bm = new Map(b.map(x => [x.id, x]))
     const am = new Map(a.map(x => [x.id, x]))
     for (const x of a) {
