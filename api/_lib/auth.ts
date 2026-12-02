@@ -1,7 +1,8 @@
 // Shared helpers for the Google sign-in functions (Vercel). Files starting with "_" are not exposed as endpoints.
 // The long-lived Google refresh token is kept only here, encrypted in an HttpOnly cookie: it never reaches the page.
 
-export const SCOPES = 'https://www.googleapis.com/auth/drive.file openid email profile'
+export const DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.file'
+export const SCOPES = `${DRIVE_SCOPE} openid email profile`
 export const STATE_COOKIE = 'amm_state'
 export const TOKEN_COOKIE = 'amm_rt'
 export const COOKIE_PATH = '/api/auth'

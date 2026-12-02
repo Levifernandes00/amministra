@@ -17,7 +17,7 @@ export async function GET(request: Request) {
       client_id: clientId(), client_secret: env('GOOGLE_CLIENT_SECRET'), refresh_token: refreshToken, grant_type: 'refresh_token',
     }),
   })
-  const body = await res.json().catch(() => ({})) as { access_token?: string; expires_in?: number; id_token?: string; error?: string }
+  const body = await res.json().catch(() => ({})) as { access_token?: string; expires_in?: number; id_token?: string; error?: string; scope?: string }
   if (!res.ok || !body.access_token) {
     // invalid_grant = access revoked, password changed, or unused for months: a new sign-in is needed.
     const revoked = body.error === 'invalid_grant'
@@ -26,7 +26,7 @@ export async function GET(request: Request) {
   const profile = profileFromIdToken(body.id_token)
   // Sliding expiry: each use keeps the cookie for another 180 days.
   return json(
-    { access_token: body.access_token, expires_in: body.expires_in || 3600, ...profile },
+    { access_token: body.access_token, expires_in: body.expires_in || 3600, scope: body.scope || '', ...profile },
     200,
     { 'Set-Cookie': cookie(TOKEN_COOKIE, sealed, TOKEN_COOKIE_DAYS * 86400) },
   )

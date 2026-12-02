@@ -162,6 +162,7 @@ export function useDriveSync<D extends HistoryDoc>(params: {
         window.history.replaceState(null, '', `${window.location.pathname}${query ? `?${query}` : ''}${window.location.hash}`)
       }
       if (result === 'error') setError('Accesso a Google non riuscito. Riprova.')
+      if (result === 'noscope') { setError(drive.MISSING_DRIVE_PERMISSION); setStatus(stateRef.current ? 'reconnect' : 'off') }
       if (result === 'connected' && drive.hasToken()) {
         const profile = drive.signedInProfile()
         const name = profile?.name || await (await getApi()).user()

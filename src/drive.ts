@@ -9,7 +9,9 @@ declare global {
   interface Window { google?: any; gapi?: any }
 }
 
-const SCOPE = 'https://www.googleapis.com/auth/drive.file'
+const DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.file'
+// openid/email/profile give the person's name without needing the Drive permission.
+const SCOPE = `${DRIVE_SCOPE} openid email profile`
 const API = 'https://www.googleapis.com/drive/v3'
 const UPLOAD = 'https://www.googleapis.com/upload/drive/v3'
 const META_FIELDS = 'id,version,modifiedTime,lastModifyingUser(displayName,emailAddress)'
@@ -28,9 +30,22 @@ function loadScript(src: string) {
   })
 }
 
+/**
+ * Google shows the permissions as checkboxes: if the Drive one is left unticked, sign-in still succeeds but the
+ * app cannot use the data file ("Request had insufficient authentication scopes").
+ */
+export const MISSING_DRIVE_PERMISSION = 'Hai effettuato l\'accesso, ma senza il permesso per Google Drive. '
+  + 'Riprova “Accedi con Google” e, nella schermata di Google, spunta la casella “Visualizzare, modificare, creare '
+  + 'ed eliminare solo i file di Google Drive specifici che utilizzi con questa app” (oppure “Seleziona tutto”) prima di Continua.'
+export class DrivePermissionError extends AuthError {
+  constructor() { super(MISSING_DRIVE_PERMISSION) }
+}
+const hasDriveScope = (scope: unknown) => String(scope || '').split(/\s+/).includes(DRIVE_SCOPE)
+
 let token: { value: string; expiresAt: number } | null = null
 let tokenClient: any = null
 let pending: { resolve: (t: string) => void; reject: (e: Error) => void } | null = null
+let askConsentAgain = false // after a missing Drive permission, show Google's checkboxes again
 
 async function getTokenClient() {
   if (tokenClient) return tokenClient
@@ -42,6 +57,13 @@ async function getTokenClient() {
       const p = pending
       pending = null
       if (response.error) { p?.reject(new AuthError(response.error_description || response.error)); return }
+      if (!hasDriveScope(response.scope) && !window.google.accounts.oauth2.hasGrantedAllScopes(response, DRIVE_SCOPE)) {
+        token = null
+        askConsentAgain = true
+        p?.reject(new DrivePermissionError())
+        return
+      }
+      askConsentAgain = false
       token = { value: response.access_token, expiresAt: Date.now() + (Number(response.expires_in) || 3600) * 1000 }
       p?.resolve(token.value)
     },
@@ -69,6 +91,8 @@ async function fetchServerToken(): Promise<boolean> {
   if (res.status === 401) { token = null; return false }
   const j = await res.json()
   if (!res.ok || !j.access_token) throw new Error('Rinnovo dell\'accesso non riuscito. Riprovo tra poco.')
+  // An access saved without the Drive permission is of no use: treat it as not signed in (sign in again).
+  if (j.scope && !hasDriveScope(j.scope)) { token = null; return false }
   token = { value: j.access_token, expiresAt: Date.now() + (Number(j.expires_in) || 3600) * 1000 }
   serverProfile = { name: j.name || j.email || '', email: j.email || '' }
   return true
@@ -103,7 +127,7 @@ export async function signIn(selectAccount = false) {
   const client = await getTokenClient()
   return new Promise<string>((resolve, reject) => {
     pending = { resolve, reject }
-    client.requestAccessToken({ prompt: selectAccount ? 'select_account' : '' })
+    client.requestAccessToken({ prompt: askConsentAgain ? 'consent' : selectAccount ? 'select_account' : '' })
   })
 }
 
@@ -126,6 +150,7 @@ async function call(url: string, init: RequestInit = {}) {
     let message = `Errore Google Drive (${res.status})`
     try { message = (await res.json()).error?.message || message } catch { /* not JSON */ }
     if (res.status === 404) message = 'File non trovato su Drive, oppure non condiviso con questo account.'
+    if (res.status === 403 && /insufficient.*scope/i.test(message)) { token = null; askConsentAgain = true; throw new DrivePermissionError() }
     throw new Error(message)
   }
   return res
@@ -138,6 +163,12 @@ const toMeta = (j: any): DriveMeta => ({
 
 export const googleDrive: DriveApi = {
   async user() {
+    if (serverProfile?.name) return serverProfile.name
+    // The name comes from the Google profile (openid/profile), so it does not depend on the Drive permission.
+    try {
+      const j = await (await call('https://openidconnect.googleapis.com/v1/userinfo')).json()
+      if (j.name || j.email) return j.name || j.email
+    } catch (e) { if (e instanceof AuthError) throw e }
     const j = await (await call(`${API}/about?fields=user(displayName,emailAddress)`)).json()
     return j.user?.displayName || j.user?.emailAddress || 'Utente Google'
   },
