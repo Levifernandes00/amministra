@@ -142,6 +142,11 @@ export async function signOut() {
   serverProfile = null
 }
 
+/** A Drive answer that was not OK; `status` is the HTTP code (404 = not found or not shared with the app). */
+export class DriveHttpError extends Error {
+  constructor(message: string, public status: number) { super(message) }
+}
+
 async function call(url: string, init: RequestInit = {}) {
   if (!hasToken()) throw new AuthError()
   const res = await fetch(url, { ...init, headers: { ...(init.headers || {}), Authorization: `Bearer ${token!.value}` } })
@@ -151,7 +156,7 @@ async function call(url: string, init: RequestInit = {}) {
     try { message = (await res.json()).error?.message || message } catch { /* not JSON */ }
     if (res.status === 404) message = 'File non trovato su Drive, oppure non condiviso con questo account.'
     if (res.status === 403 && /insufficient.*scope/i.test(message)) { token = null; askConsentAgain = true; throw new DrivePermissionError() }
-    throw new Error(message)
+    throw new DriveHttpError(message, res.status)
   }
   return res
 }
@@ -223,4 +228,92 @@ export async function pickSharedFile(): Promise<string | null> {
       .build()
       .setVisible(true)
   })
+}
+
+// ---------- Attachments and imported files (see attachments.ts) ----------
+
+/**
+ * The app may only write in a folder it created or that this person picked (Google's drive.file permission).
+ * The person who created the shared file has the folder already; the others pick it once with pickDataFolder().
+ */
+export class FolderAccessError extends Error {
+  constructor() {
+    super('Per salvare file su Drive, autorizza una volta la cartella “' + FOLDER_NAME + '” (quella con il file dei dati).')
+  }
+}
+
+export type UploadedFile = { fileId: string; name: string; mimeType: string; size: number }
+
+/** What the attachment features need from Drive. The real one is below; drive-fake.ts has a test one. */
+export interface FilesApi {
+  /** The folder that holds the shared data file. */
+  dataFolder(dataFileId: string): Promise<string>
+  upload(parentId: string, name: string, file: Blob, properties: Record<string, string>): Promise<UploadedFile>
+  /** Moves one of this person's own files to the Drive trash. Throws for files uploaded by others. */
+  trash(fileId: string): Promise<void>
+}
+
+const folderOf = new Map<string, string>()
+
+export const googleFiles: FilesApi = {
+  async dataFolder(dataFileId) {
+    const known = folderOf.get(dataFileId)
+    if (known) return known
+    const j = await (await call(`${API}/files/${dataFileId}?supportsAllDrives=true&fields=parents`)).json()
+    const parent = j.parents?.[0]
+    if (!parent) throw new FolderAccessError()
+    folderOf.set(dataFileId, parent)
+    return parent
+  },
+  async upload(parentId, name, file, properties) {
+    const mimeType = file.type || 'application/octet-stream'
+    const boundary = `amministra${Date.now()}${Math.random().toString(36).slice(2)}`
+    const meta = JSON.stringify({ name, mimeType, parents: [parentId], appProperties: properties })
+    const body = new Blob([
+      `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${meta}\r\n`,
+      `--${boundary}\r\nContent-Type: ${mimeType}\r\n\r\n`, file, `\r\n--${boundary}--\r\n`,
+    ])
+    try {
+      const j = await (await call(`${UPLOAD}/files?uploadType=multipart&supportsAllDrives=true&fields=id,name,mimeType,size`, {
+        method: 'POST', headers: { 'Content-Type': `multipart/related; boundary=${boundary}` }, body,
+      })).json()
+      return { fileId: j.id, name: j.name || name, mimeType: j.mimeType || mimeType, size: Number(j.size) || file.size }
+    } catch (e) {
+      // The folder exists but this person never gave the app access to it.
+      if (e instanceof DriveHttpError && (e.status === 404 || (e.status === 403 && !/rate|quota|limit/i.test(e.message)))) throw new FolderAccessError()
+      throw e
+    }
+  },
+  async trash(fileId) {
+    await call(`${API}/files/${fileId}?supportsAllDrives=true&fields=id`, {
+      method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ trashed: true }),
+    })
+  },
+}
+
+/** Google's picker on folders: the person picks the "Amministra" folder, which lets the app save files in it. */
+export async function pickDataFolder(expectedId: string): Promise<boolean> {
+  if (!hasToken()) throw new AuthError()
+  await loadScript('https://apis.google.com/js/api.js')
+  await new Promise<void>(resolve => window.gapi.load('picker', () => resolve()))
+  const picker = window.google.picker
+  const picked = await new Promise<string | null>(resolve => {
+    const view = new picker.DocsView(picker.ViewId.FOLDERS).setSelectFolderEnabled(true).setIncludeFolders(true).setQuery(FOLDER_NAME)
+    new picker.PickerBuilder()
+      .addView(view)
+      .enableFeature(picker.Feature.SUPPORT_DRIVES)
+      .setOAuthToken(token!.value)
+      .setDeveloperKey(driveConfig.apiKey)
+      .setAppId(driveConfig.appId)
+      .setTitle(`Scegli la cartella “${FOLDER_NAME}” (quella con ${FILE_NAME})`)
+      .setCallback((data: any) => {
+        if (data.action === picker.Action.PICKED) resolve(data.docs?.[0]?.id || null)
+        else if (data.action === picker.Action.CANCEL) resolve(null)
+      })
+      .build()
+      .setVisible(true)
+  })
+  if (!picked) return false
+  if (picked !== expectedId) throw new Error(`Questa non è la cartella giusta: scegli “${FOLDER_NAME}”, quella che contiene ${FILE_NAME}.`)
+  return true
 }

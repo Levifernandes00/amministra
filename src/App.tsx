@@ -2,6 +2,8 @@ import { ChangeEvent, DragEvent, Fragment, ReactNode, useCallback, useEffect, us
 import { HistoryEntry } from './merge'
 import { UtilityRow, isBillsCsv, isUtilitiesCsv, parseBillsCsv, parseUtilitiesCsv } from './bills'
 import { DriveStatus, useDriveSync } from './useDriveSync'
+import { Attachment, AttachmentTarget, attachmentsOf, driveFileUrl, formatBytes } from './attachments'
+import { AttachmentsApi, useAttachments } from './useAttachments'
 import * as XLSX from 'xlsx'
 import {
   PosAdjustment, PosTransaction, Utility, addDays, bankDateISO, billInfo, formatISO, isPosMovement, isSplit, labelBills,
@@ -59,7 +61,11 @@ type DataState = {
   pietaFund?: boolean // migration done: fund sector created, base = deposits + SumUp
   incomeVoci?: boolean // migration done: SumUp → POS and cash deposits → DEPOSITI on income without a voce
   supplierMatch?: boolean // migration done: code-only "voce only if" moved to the supplier's contract condition
+  attachments?: Attachment[] // files on Drive: attachments of movements, suppliers, meters, and imported files
+  driveFolderId?: string // the Drive folder that holds the shared data file (where attachments go)
 }
+/** What the attachments window is about. */
+type AttachContext = { target: AttachmentTarget; targetId: string; title: string; subtitle: string; label: string; folderKey: string }
 const defaultOpeningDate = '2026-01-01'
 /** What completeness and splits need to look up. */
 type Lookup = Pick<DataState, 'categories' | 'groups' | 'churches'> & { txById: Map<string, PosTransaction> }
@@ -253,6 +259,8 @@ function Icon({ name, size = 18 }: { name: string; size?: number }) {
     cloud: <path d="M7 18h10a4 4 0 0 0 .5-7.97A6 6 0 0 0 6 9.5 4.25 4.25 0 0 0 7 18Z"/>,
     clock: <><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></>,
     bolt: <path d="M13 3 5 13.5h6L10 21l8-10.5h-6L13 3Z"/>,
+    clip: <path d="m20 11.5-8.3 8.3a5 5 0 0 1-7.1-7.1l8.6-8.6a3.3 3.3 0 0 1 4.7 4.7l-8.6 8.6a1.7 1.7 0 0 1-2.4-2.4l7.9-7.9"/>,
+    external: <><path d="M14 4h6v6M20 4l-9 9"/><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></>,
     receipt: <><path d="M6 3h12v18l-3-2-3 2-3-2-3 2V3Z"/><path d="M9 8h6M9 12h6M9 16h3"/></>,
   }
   return <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden>{paths[name]}</svg>
@@ -408,6 +416,7 @@ function migrate(data: DataState): DataState {
     pietaFund: true,
     posTransactions: repairPosLinks(movements, withGroups.posTransactions || []),
     utilities: withGroups.utilities || [],
+    attachments: withGroups.attachments || [],
   })
 }
 
@@ -490,6 +499,49 @@ function App() {
 
   const drive = useDriveSync({ data, applyRemote, dirtyRef, normalize: migrate, notify })
   const [driveOpen, setDriveOpen] = useState(false)
+  const files = useAttachments({
+    dataFileId: drive.fileId, connected: drive.connected, mode: drive.mode, user: drive.user,
+    folderId: data.driveFolderId || '',
+    onFolderId: id => setData(d => d.driveFolderId === id ? d : { ...d, driveFolderId: id }),
+  })
+  const [attachContext, setAttachContext] = useState<AttachContext | null>(null)
+  const addAttachment = (attachment: Attachment) => setData(d => ({ ...d, attachments: [...(d.attachments || []), attachment] }))
+  const dropAttachment = (id: string) => setData(d => ({ ...d, attachments: (d.attachments || []).filter(a => a.id !== id) }))
+  const fileError = (e: unknown) => e instanceof Error ? e.message : 'Salvataggio su Drive non riuscito'
+
+  const uploadAttachments = async (context: AttachContext, chosen: File[]) => {
+    let saved = 0
+    for (const file of chosen) {
+      try {
+        addAttachment(await files.upload({ file, target: context.target, targetId: context.targetId, label: context.label, folderKey: context.folderKey }))
+        saved++
+      } catch (e) { notify(fileError(e)); break }
+    }
+    if (saved) notify(saved === 1 ? 'Allegato salvato su Google Drive' : `${saved} allegati salvati su Google Drive`)
+  }
+
+  /** Off the app's list; on Drive it goes to the trash, or to "Rimossi" when someone else uploaded it. */
+  const removeAttachment = async (attachment: Attachment, quiet = false) => {
+    dropAttachment(attachment.id)
+    const gone = await files.discard(attachment).catch(() => false)
+    if (!quiet) notify(gone ? 'Allegato rimosso' : 'Allegato tolto dall\'app: il file resta nella cartella su Drive')
+  }
+
+  const replaceAttachment = async (context: AttachContext, old: Attachment, file: File) => {
+    try {
+      addAttachment(await files.upload({ file, target: context.target, targetId: context.targetId, label: context.label, folderKey: context.folderKey }))
+    } catch (e) { notify(fileError(e)); return }
+    await removeAttachment(old, true)
+    notify('Allegato sostituito')
+  }
+
+  /** Keeps the original of every imported file on Drive (Importati/AAAA-MM), when Drive is connected. */
+  const archiveImport = (file: File, importId: string, date?: string) => {
+    if (!files.available) return
+    files.upload({ file, target: 'import', targetId: importId, label: 'importazione', folderKey: date || '' })
+      .then(attachment => { addAttachment(attachment); notify(`“${file.name}” salvato su Google Drive`) })
+      .catch(e => notify(`File importato, ma non salvato su Drive: ${fileError(e)}`))
+  }
   // Back from Google's sign-in page: reopen the Drive window at "create / open file".
   useEffect(() => { if (drive.afterLogin) setDriveOpen(true) }, [drive.afterLogin])
 
@@ -641,6 +693,12 @@ function App() {
       updateMovement(movement.id, { posAdjustments: (movement.posAdjustments || []).map(a => a.id === id ? { ...a, churchId } : a) })
     }
   }
+  const attachmentCounts = useMemo(() => {
+    const count = new Map<string, number>()
+    for (const a of data.attachments || []) count.set(`${a.target}:${a.targetId}`, (count.get(`${a.target}:${a.targetId}`) || 0) + 1)
+    return count
+  }, [data.attachments])
+  const attachmentCount = (movementId: string) => attachmentCounts.get(`movement:${movementId}`) || 0
   const incoming = periodMovements.filter(m => m.direction === 'in').reduce((s, m) => s + m.amount, 0)
   const outgoing = periodMovements.filter(m => m.direction === 'out').reduce((s, m) => s + m.amount, 0)
   const monthLabel = (ym: string) => ym === 'all' ? 'Tutti i mesi' : monthName(Number(ym.slice(0, 4)), Number(ym.slice(5, 7)))
@@ -823,7 +881,7 @@ function App() {
                   <td className="date-cell">{m.date}</td>
                   <td><button type="button" className="description" aria-expanded={open} onClick={() => toggleExpanded(m.id)}
                     title={[m.description, m.detail].filter(Boolean).join('\n')}>
-                    <span className="description-text"><strong>{m.description}</strong><span>{m.detail}</span></span>
+                    <span className="description-text"><strong>{m.description}{attachmentCount(m.id) > 0 && <span className="clip-badge" title="Allegati su Google Drive"><Icon name="clip" size={12}/>{attachmentCount(m.id)}</span>}</strong><span>{m.detail}</span></span>
                     <span className="description-chevron"><Icon name="chevron" size={14}/></span>
                   </button></td>
                   <td className={cn('amount', m.direction === 'in' ? 'positive' : 'negative')}>{m.direction === 'in' ? '+' : '−'} {euro.format(m.amount)}
@@ -853,6 +911,11 @@ function App() {
                   <div className={cn('detail-panel', m.direction === 'in' ? 'in' : 'out')}>
                     <strong>{highlightCards(m.description)}</strong>
                     {m.detail ? <p>{highlightCards(m.detail)}</p> : <p className="muted">Nessun dettaglio nell'estratto.</p>}
+                    <button type="button" className="secondary attach-button" onClick={() => setAttachContext({
+                      target: 'movement', targetId: m.id, title: 'Allegati del movimento',
+                      subtitle: `${m.date} · ${m.description} · ${m.direction === 'in' ? '+' : '−'} ${euro.format(m.amount)}`,
+                      label: m.description, folderKey: bankDateISO(m.date) || m.date,
+                    })}><Icon name="clip" size={15}/>{attachmentCount(m.id) ? `Allegati (${attachmentCount(m.id)})` : 'Allega file'}</button>
                     <dl>
                       <div><dt>Data contabile</dt><dd>{m.date}</dd></div>
                       <div><dt>Data valuta</dt><dd>{m.valueDate || '—'}</dd></div>
@@ -917,6 +980,7 @@ function App() {
       : page === 'report' ? <ReportPage data={data} lookup={lookup} onPieta={() => setPietaOpen(true)}/>
       : page === 'history' ? <HistoryPage history={drive.history} connected={drive.connected} onConnect={() => setDriveOpen(true)}/>
       : page === 'utilities' ? <UtilitiesPage data={data}
+        onAttach={u => setAttachContext({ target: 'utility', targetId: u.id, title: 'Documenti dell\'utenza', subtitle: `${u.code}${u.name ? ` · ${u.name}` : ''}`, label: u.code, folderKey: u.code })}
         onAdd={code => setEditingUtility({ code })}
         onEdit={utility => setEditingUtility({ utility })}
         onDelete={utility => {
@@ -925,6 +989,7 @@ function App() {
         }}
         onImport={() => setImportOpen(true)}/>
       : page === 'suppliers' ? <SuppliersPage data={data}
+        onAttach={s => setAttachContext({ target: 'supplier', targetId: s.id, title: 'Documenti del fornitore', subtitle: s.name, label: s.name, folderKey: s.name })}
         onAdd={() => setEditingSupplier({})}
         onEdit={supplier => setEditingSupplier({ supplier })}
         onDelete={deleteSupplier}
@@ -941,7 +1006,7 @@ function App() {
       : <RegistryPage type={page} data={data} lookup={lookup} onAdd={() => setEditing({ type: page })} onEdit={entity => setEditing({ type: page, entity })} onDelete={entity => deleteEntity(page, entity)}/>}
     </main>
 
-    {importOpen && <ImportModal onClose={() => setImportOpen(false)} onImportPos={importPos} onImportBills={importBills} onImportUtilities={importUtilities} onImport={(movements, record) => {
+    {importOpen && <ImportModal onClose={() => setImportOpen(false)} onArchive={archiveImport} archiving={files.available} onImportPos={importPos} onImportBills={importBills} onImportUtilities={importUtilities} onImport={(movements, record) => {
       const kept = data.movements.filter(m => m.importId !== 'demo')
       const merged = mergeImported(kept, movements)
       const sumup = matchPosMovements(merged.added, data.posTransactions)
@@ -982,6 +1047,15 @@ function App() {
         onClose={() => setAdjusting(null)} onSave={(txIds, adjustments) => savePosAdjust(movement.id, txIds, adjustments)}/>
     })()}
     {editing && <EntityModal type={editing.type} entity={editing.entity} initialGroupId={editing.groupId} sectors={data.sectors} groups={data.groups} onClose={() => setEditing(null)} onSave={saveEntity}/>}
+    {attachContext && <AttachmentsModal context={attachContext} files={files} connected={drive.connected}
+      list={attachmentsOf(data.attachments, attachContext.target, attachContext.targetId)}
+      onUpload={chosen => uploadAttachments(attachContext, chosen)}
+      onReplace={(old, file) => replaceAttachment(attachContext, old, file)}
+      onRemove={attachment => {
+        if (window.confirm(`Rimuovere “${attachment.originalName || attachment.name}”?`)) removeAttachment(attachment)
+      }}
+      onConnect={() => { setAttachContext(null); setDriveOpen(true) }}
+      onClose={() => setAttachContext(null)}/>}
     {driveOpen && <DriveModal drive={drive} onClose={() => { setDriveOpen(false); drive.clearAfterLogin() }}/>}
     {pietaOpen && <PietaModal data={data} onClose={() => setPietaOpen(false)} onSave={patch => {
       setData(d => ({ ...d, ...patch }))
@@ -1015,6 +1089,73 @@ function App() {
       </div>
     </div>}
     {toast && <div className="toast"><Icon name="check" size={16}/>{toast}</div>}
+  </div>
+}
+
+function AttachButton({ count, onClick }: { count: number; onClick: () => void }) {
+  return <button title={count ? `${count} documenti su Google Drive` : 'Allega documenti'} className={cn('attach-count', count > 0 && 'has')} onClick={onClick}>
+    <Icon name="clip" size={17}/>{count > 0 && <span>{count}</span>}
+  </button>
+}
+
+function AttachmentsModal({ context, files, connected, list, onUpload, onReplace, onRemove, onConnect, onClose }: {
+  context: AttachContext; files: AttachmentsApi; connected: boolean; list: Attachment[]
+  onUpload: (files: File[]) => void; onReplace: (old: Attachment, file: File) => void; onRemove: (a: Attachment) => void
+  onConnect: () => void; onClose: () => void
+}) {
+  const input = useRef<HTMLInputElement>(null)
+  const replaceInput = useRef<HTMLInputElement>(null)
+  const [replacing, setReplacing] = useState<Attachment | null>(null)
+  const [dragging, setDragging] = useState(false)
+  const [error, setError] = useState('')
+  const choose = (chosen: FileList | null) => { if (chosen?.length) onUpload([...chosen]) }
+  const authorize = async () => {
+    setError('')
+    try { await files.authorizeFolder() } catch (e) { setError(e instanceof Error ? e.message : 'Autorizzazione non riuscita') }
+  }
+  const when = (iso: string) => new Date(iso).toLocaleString('it-IT', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' })
+  return <div className="modal-backdrop" onMouseDown={e => e.target === e.currentTarget && onClose()}>
+    <div className="modal">
+      <div className="modal-header"><div><span>GOOGLE DRIVE</span><h2>{context.title}</h2><p>{context.subtitle}</p></div><button onClick={onClose}><Icon name="close"/></button></div>
+      <div className="modal-body">
+        {!connected ? <div className="info-box"><Icon name="cloud" size={17}/><div><strong>Google Drive non collegato</strong>
+          <span>I documenti vengono salvati nella cartella “Amministra” su Drive, accanto ai dati. Collega Drive per usarli.</span>
+          <button className="primary" type="button" onClick={onConnect}>Collega Google Drive</button></div></div>
+        : <>
+          {files.needFolder && <div className="balance-note warn attach-authorize">
+            <span>Per salvare file serve un permesso in più: scegli una volta la cartella “Amministra” (quella con il file dei dati).</span>
+            <button className="primary" type="button" disabled={files.busy} onClick={authorize}>Scegli la cartella</button>
+          </div>}
+          <div className={cn('dropzone compact', dragging && 'dragging')} onDragOver={e => { e.preventDefault(); setDragging(true) }} onDragLeave={() => setDragging(false)}
+            onDrop={e => { e.preventDefault(); setDragging(false); choose(e.dataTransfer.files) }} onClick={() => !files.busy && input.current?.click()}>
+            <input ref={input} type="file" multiple hidden onChange={(e: ChangeEvent<HTMLInputElement>) => { choose(e.target.files); e.target.value = '' }}/>
+            <div className="upload-icon"><Icon name={files.busy ? 'cloud' : 'upload'} size={22}/></div>
+            <strong>{files.busy ? 'Salvataggio su Drive…' : 'Trascina qui i file o clicca per sceglierli'}</strong>
+            <small>PDF, foto, fogli di calcolo · massimo 25 MB per file</small>
+          </div>
+          <input ref={replaceInput} type="file" hidden onChange={(e: ChangeEvent<HTMLInputElement>) => {
+            const file = e.target.files?.[0]
+            if (file && replacing) onReplace(replacing, file)
+            setReplacing(null); e.target.value = ''
+          }}/>
+        </>}
+        {error && <div className="error-box">{error}</div>}
+        <div className="attach-list">
+          {list.map(a => <div className="attach-row" key={a.id}>
+            <div className="entity-icon"><Icon name="file"/></div>
+            <div className="entity-name"><strong title={a.name}>{a.originalName || a.name}</strong>
+              <span>{formatBytes(a.size)} · {a.createdBy} · {when(a.createdAt)}{a.folder.length ? ` · ${a.folder.join(' / ')}` : ''}</span></div>
+            <div className="row-actions">
+              <a className="icon-link" title="Apri su Google Drive" href={driveFileUrl(a.fileId)} target="_blank" rel="noreferrer"><Icon name="external" size={17}/></a>
+              {connected && <button title="Sostituisci con un altro file" disabled={files.busy} onClick={() => { setReplacing(a); replaceInput.current?.click() }}><Icon name="upload" size={17}/></button>}
+              <button title="Rimuovi" className="danger" disabled={files.busy} onClick={() => onRemove(a)}><Icon name="trash" size={17}/></button>
+            </div>
+          </div>)}
+          {!list.length && <div className="empty-state"><Icon name="clip" size={26}/><strong>Nessun documento</strong><span>I file aggiunti qui si aprono con Google Drive.</span></div>}
+        </div>
+      </div>
+      <div className="modal-footer"><button className="secondary" onClick={onClose}>Chiudi</button></div>
+    </div>
   </div>
 }
 
@@ -1687,9 +1828,9 @@ function categoryLabel(data: Pick<DataState, 'categories' | 'groups'>, id: strin
   return group ? `${group.name} · ${category.name}` : category.name
 }
 
-function SuppliersPage({ data, onAdd, onEdit, onDelete, onFeeCategory, onFeeChurch }: {
+function SuppliersPage({ data, onAdd, onEdit, onDelete, onFeeCategory, onFeeChurch, onAttach }: {
   data: DataState; onAdd: () => void; onEdit: (s: Supplier) => void; onDelete: (s: Supplier) => void
-  onFeeCategory: (id: string) => void; onFeeChurch: (id: string) => void
+  onFeeCategory: (id: string) => void; onFeeChurch: (id: string) => void; onAttach: (s: Supplier) => void
 }) {
   const [query, setQuery] = useState('')
   const q = normalizeWords(query)
@@ -1736,7 +1877,7 @@ function SuppliersPage({ data, onAdd, onEdit, onDelete, onFeeCategory, onFeeChur
               <span>{s.match?.trim() ? `Solo per: ${s.match} · ` : ''}{church || 'Chiesa da scegliere'} · {voce || 'Nessuna voce'}</span>
             </div>
             <span className={cn('sector-badge', !n && 'muted')}>{n} {n === 1 ? 'movimento' : 'movimenti'}</span>
-            <div className="row-actions"><button title="Modifica" onClick={() => onEdit(s)}><Icon name="edit" size={17}/></button><button title="Elimina" className="danger" onClick={() => onDelete(s)}><Icon name="trash" size={17}/></button></div>
+            <div className="row-actions"><AttachButton count={attachmentsOf(data.attachments, 'supplier', s.id).length} onClick={() => onAttach(s)}/><button title="Modifica" onClick={() => onEdit(s)}><Icon name="edit" size={17}/></button><button title="Elimina" className="danger" onClick={() => onDelete(s)}><Icon name="trash" size={17}/></button></div>
           </div>
         })}
         {!items.length && <div className="empty-state"><Icon name="search" size={28}/><strong>Nessun fornitore trovato</strong><span>Prova a modificare la ricerca.</span></div>}
@@ -1746,8 +1887,9 @@ function SuppliersPage({ data, onAdd, onEdit, onDelete, onFeeCategory, onFeeChur
 }
 
 /** ESA meter codes → church. Bills are split by these when their payment is matched. */
-function UtilitiesPage({ data, onAdd, onEdit, onDelete, onImport }: {
+function UtilitiesPage({ data, onAdd, onEdit, onDelete, onImport, onAttach }: {
   data: DataState; onAdd: (code?: string) => void; onEdit: (u: Utility) => void; onDelete: (u: Utility) => void; onImport: () => void
+  onAttach: (u: Utility) => void
 }) {
   const [query, setQuery] = useState('')
   const q = normalizeWords(query)
@@ -1782,7 +1924,7 @@ function UtilitiesPage({ data, onAdd, onEdit, onDelete, onImport }: {
             <div className="entity-icon"><Icon name="bolt"/></div>
             <div className="entity-name"><strong>{u.code}{u.name && ` · ${u.name}`}</strong><span>{churchName(u.churchId) || 'Chiesa da scegliere'}</span></div>
             <span className={cn('sector-badge', !n && 'muted')}>{n} {n === 1 ? 'fattura' : 'fatture'}</span>
-            <div className="row-actions"><button title="Modifica" onClick={() => onEdit(u)}><Icon name="edit" size={17}/></button><button title="Elimina" className="danger" onClick={() => onDelete(u)}><Icon name="trash" size={17}/></button></div>
+            <div className="row-actions"><AttachButton count={attachmentsOf(data.attachments, 'utility', u.id).length} onClick={() => onAttach(u)}/><button title="Modifica" onClick={() => onEdit(u)}><Icon name="edit" size={17}/></button><button title="Elimina" className="danger" onClick={() => onDelete(u)}><Icon name="trash" size={17}/></button></div>
           </div>
         })}
         {!items.length && <div className="empty-state"><Icon name="bolt" size={28}/><strong>Nessuna utenza</strong><span>Importa il file “Codici utenze” con il pulsante in alto.</span></div>}
@@ -2050,9 +2192,12 @@ function readPosWorkbook(workbook: XLSX.WorkBook): PosTransaction[] | null {
   return out
 }
 
-function ImportModal({ onClose, onImport, onImportPos, onImportBills, onImportUtilities }: {
+function ImportModal({ onClose, onImport, onImportPos, onImportBills, onImportUtilities, onArchive, archiving }: {
   onClose: () => void; onImport: (m: Movement[], r: ImportRecord) => void; onImportPos: (tx: PosTransaction[]) => void
   onImportBills: (bills: PosTransaction[], fileName: string) => void; onImportUtilities: (rows: UtilityRow[]) => void
+  /** Called once the file was read correctly, to keep a copy of it on Drive. */
+  onArchive: (file: File, importId: string, date?: string) => void
+  archiving: boolean
 }) {
   const input = useRef<HTMLInputElement>(null)
   const [file, setFile] = useState<File | null>(null)
@@ -2075,19 +2220,21 @@ function ImportModal({ onClose, onImport, onImportPos, onImportBills, onImportUt
         if (isBillsCsv(text)) {
           const bills = parseBillsCsv(text, file.name)
           if (!bills.length) throw new Error('Nessuna fattura valida nel file.')
+          onArchive(file, uid(), bills[0]?.payDate)
           onImportBills(bills, file.name)
           return
         }
         if (isUtilitiesCsv(text)) {
           const rows = parseUtilitiesCsv(text)
           if (!rows.length) throw new Error('Nessun codice utenza nel file.')
+          onArchive(file, uid())
           onImportUtilities(rows)
           return
         }
       }
       const workbook = XLSX.read(await file.arrayBuffer(), { type: 'array', cellDates: false })
       const pos = readPosWorkbook(workbook)
-      if (pos) { onImportPos(pos); return }
+      if (pos) { onArchive(file, uid(), pos[0]?.date); onImportPos(pos); return }
       const sheet = workbook.Sheets[workbook.SheetNames[0]]
       const rows = XLSX.utils.sheet_to_json<unknown[]>(sheet, { header: 1, defval: '', raw: false })
       const headerIndex = rows.findIndex(row => row.some(cell => String(cell).trim() === 'Data Contabile'))
@@ -2112,6 +2259,7 @@ function ImportModal({ onClose, onImport, onImportPos, onImportBills, onImportUt
       })
       if (!movements.length) throw new Error('Nessun movimento valido trovato nel file.')
       const month = getMonthLabel(movements[0].date)
+      onArchive(file, importId, movements[0].date)
       onImport(movements, { id: importId, name: file.name, month, count: movements.length, createdAt: 'Adesso' })
     } catch (e) { setError(e instanceof Error ? e.message : 'Impossibile leggere il file.'); setLoading(false) }
   }
@@ -2126,6 +2274,7 @@ function ImportModal({ onClose, onImport, onImportPos, onImportBills, onImportUt
             : <><div className="upload-icon"><Icon name="upload" size={25}/></div><strong>Trascina qui il tuo estratto</strong><span>oppure clicca per selezionare un file</span><small>Formati supportati: XLSX, XLS e CSV</small></>}
         </div>
         <div className="info-box"><Icon name="check" size={17}/><div><strong>Formato riconosciuto automaticamente</strong><span>Estratto conto: colonne Data Contabile, Dare, Avere e descrizioni. File POS: foglio “Transazioni”, usato per ripartire gli accrediti SumUp per chiesa. Fatture ESA luce/gas (CSV “Numero Fattura;Codice Utenza;…”) e tabella “Codici utenze”.</span></div></div>
+        <div className="info-box"><Icon name="cloud" size={17}/><div><strong>{archiving ? 'Copia su Google Drive' : 'Google Drive non collegato'}</strong><span>{archiving ? 'Il file originale viene salvato anche su Drive, nella cartella Importati del mese.' : 'Collega Drive (icona della nuvola) per conservare anche i file importati.'}</span></div></div>
         {error && <div className="error-box">{error}</div>}
       </div>
       <div className="modal-footer"><button className="secondary" onClick={onClose}>Annulla</button><button className="primary" disabled={!file || loading} onClick={parse}>{loading ? 'Lettura in corso…' : 'Importa movimenti'}<Icon name="chevron" size={16}/></button></div>

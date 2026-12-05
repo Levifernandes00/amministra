@@ -85,3 +85,22 @@ export function profileFromIdToken(idToken?: string) {
     return { email: '', name: '' }
   }
 }
+
+/**
+ * The signed-in person's Google access token, from the refresh token in the encrypted cookie.
+ * Returns '' when nobody is signed in on this browser.
+ */
+export async function userAccessToken(request: Request) {
+  const sealed = readCookie(request, TOKEN_COOKIE)
+  if (!sealed) return ''
+  let refreshToken = ''
+  try { refreshToken = JSON.parse(await decrypt(sealed)).rt || '' } catch { /* invalid cookie */ }
+  if (!refreshToken) return ''
+  const res = await fetch('https://oauth2.googleapis.com/token', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ client_id: clientId(), client_secret: env('GOOGLE_CLIENT_SECRET'), refresh_token: refreshToken, grant_type: 'refresh_token' }),
+  })
+  const body = await res.json().catch(() => ({})) as { access_token?: string }
+  return res.ok && body.access_token ? body.access_token : ''
+}
