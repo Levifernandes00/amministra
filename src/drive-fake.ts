@@ -55,6 +55,8 @@ export function fakeFiles(): import('./drive').FilesApi {
     async upload(_parentId, name, file) {
       return { fileId: `fake-file-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`, name, mimeType: file.type || 'application/octet-stream', size: file.size }
     },
+    async findFolder() { return null },
+    async createFolder(_parentId, name) { return `fake-folder-${name}-${Math.random().toString(36).slice(2, 7)}` },
     async trash() { /* nothing to delete */ },
   }
 }

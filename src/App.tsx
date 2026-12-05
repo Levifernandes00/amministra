@@ -63,6 +63,7 @@ type DataState = {
   supplierMatch?: boolean // migration done: code-only "voce only if" moved to the supplier's contract condition
   attachments?: Attachment[] // files on Drive: attachments of movements, suppliers, meters, and imported files
   driveFolderId?: string // the Drive folder that holds the shared data file (where attachments go)
+  driveFolders?: Record<string, string> // its subfolders by path ("Allegati/Movimenti/2026-12" → folder id)
 }
 /** What the attachments window is about. */
 type AttachContext = { target: AttachmentTarget; targetId: string; title: string; subtitle: string; label: string; folderKey: string }
@@ -503,6 +504,8 @@ function App() {
     dataFileId: drive.fileId, connected: drive.connected, mode: drive.mode, user: drive.user,
     folderId: data.driveFolderId || '',
     onFolderId: id => setData(d => d.driveFolderId === id ? d : { ...d, driveFolderId: id }),
+    folders: data.driveFolders || {},
+    onFolder: (path, id) => setData(d => d.driveFolders?.[path] === id ? d : { ...d, driveFolders: { ...d.driveFolders, [path]: id } }),
   })
   const [attachContext, setAttachContext] = useState<AttachContext | null>(null)
   const addAttachment = (attachment: Attachment) => setData(d => ({ ...d, attachments: [...(d.attachments || []), attachment] }))

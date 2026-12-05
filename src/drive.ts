@@ -249,6 +249,9 @@ export interface FilesApi {
   /** The folder that holds the shared data file. */
   dataFolder(dataFileId: string): Promise<string>
   upload(parentId: string, name: string, file: Blob, properties: Record<string, string>): Promise<UploadedFile>
+  /** A folder with this name under `parentId` that this person can use with the app (null if none). */
+  findFolder(parentId: string, name: string): Promise<string | null>
+  createFolder(parentId: string, name: string): Promise<string>
   /** Moves one of this person's own files to the Drive trash. Throws for files uploaded by others. */
   trash(fileId: string): Promise<void>
 }
@@ -283,6 +286,18 @@ export const googleFiles: FilesApi = {
       if (e instanceof DriveHttpError && (e.status === 404 || (e.status === 403 && !/rate|quota|limit/i.test(e.message)))) throw new FolderAccessError()
       throw e
     }
+  },
+  async findFolder(parentId, name) {
+    const q = `name='${name.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}' and '${parentId}' in parents and mimeType='application/vnd.google-apps.folder' and trashed=false`
+    const j = await (await call(`${API}/files?q=${encodeURIComponent(q)}&fields=files(id)&pageSize=1&supportsAllDrives=true&includeItemsFromAllDrives=true`)).json()
+    return j.files?.[0]?.id || null
+  },
+  async createFolder(parentId, name) {
+    const j = await (await call(`${API}/files?supportsAllDrives=true&fields=id`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name, mimeType: 'application/vnd.google-apps.folder', parents: [parentId] }),
+    })).json()
+    return j.id
   },
   async trash(fileId) {
     await call(`${API}/files/${fileId}?supportsAllDrives=true&fields=id`, {

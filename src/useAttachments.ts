@@ -57,8 +57,34 @@ export function useAttachments(params: {
   dataFileId: string; connected: boolean; mode: 'server' | 'browser' | 'fake' | null; user: string
   /** Amministra folder id saved in the shared data (Drive may not tell others the data file's folder). */
   folderId: string; onFolderId: (id: string) => void
+  /** Subfolder ids by path ("Allegati/Movimenti/2026-12"), kept in the shared data so nobody creates duplicates. */
+  folders: Record<string, string>; onFolder: (path: string, id: string) => void
 }) {
-  const { dataFileId, connected, mode, user, folderId, onFolderId } = params
+  const { dataFileId, connected, mode, user, folderId, onFolderId, folders, onFolder } = params
+
+  /**
+   * Finds or creates the subfolders with this person's own account. Works for the folders the app can use
+   * (always for whoever created the Amministra folder); returns null when one of them is someone else's
+   * folder the app cannot write to — the file then goes to the top and the server moves it, if configured.
+   */
+  const subfolder = useCallback(async (api: FilesApi, root: string, path: string[]) => {
+    let parent = root
+    let built = ''
+    try {
+      for (const name of path) {
+        built = built ? `${built}/${name}` : name
+        let id: string | undefined = folders[built]
+        if (!id) {
+          id = await api.findFolder(parent, name) || await api.createFolder(parent, name)
+          onFolder(built, id)
+        }
+        parent = id
+      }
+      return parent
+    } catch {
+      return null
+    }
+  }, [folders, onFolder])
 
   /** The folder that holds the data file: from the shared data, or asked to Drive and then saved there. */
   const rootFolder = useCallback(async (api: FilesApi) => {
@@ -82,15 +108,30 @@ export function useAttachments(params: {
       const drive = driveConfig.fake ? null : await import('./drive')
       const root = await rootFolder(api)
       const name = attachmentFileName(req.file.name, req.label)
+      const properties = { amministraTarget: req.target, amministraTargetId: req.targetId }
+      const wanted = attachmentFolder(req.target, req.folderKey)
+      // 1. Straight into the subfolder, with this person's account.
+      const target = await subfolder(api, root, wanted)
+      if (target) {
+        try {
+          const uploaded = await api.upload(target, name, req.file, properties)
+          setNeedFolder(false)
+          setFolderNotice('')
+          return {
+            id: uid(), fileId: uploaded.fileId, name: uploaded.name, originalName: req.file.name, mimeType: uploaded.mimeType,
+            size: uploaded.size, target: req.target, targetId: req.targetId, folder: wanted, createdBy: user || 'Utente', createdAt: new Date().toISOString(),
+          }
+        } catch { /* someone else's subfolder: go on with the top folder */ }
+      }
+      // 2. Into the Amministra folder itself; on the website the service account then moves it.
       let uploaded
       try {
-        uploaded = await api.upload(root, name, req.file, { amministraTarget: req.target, amministraTargetId: req.targetId })
+        uploaded = await api.upload(root, name, req.file, properties)
       } catch (e) {
         if (drive && e instanceof drive.FolderAccessError) setNeedFolder(true)
         throw e
       }
       setNeedFolder(false)
-      const wanted = attachmentFolder(req.target, req.folderKey)
       let folder: string[] = []
       if (mode === 'server') {
         const result = await postJson('/api/files/organize', { dataFileId, fileId: uploaded.fileId, folder: wanted }).catch(() => null)
@@ -105,7 +146,7 @@ export function useAttachments(params: {
     } finally {
       setBusy(false)
     }
-  }, [connected, dataFileId, mode, user, rootFolder])
+  }, [connected, dataFileId, mode, user, rootFolder, subfolder])
 
   /**
    * Takes the file off Drive: to the trash when this person uploaded it, otherwise (on the website) into "Rimossi".
