@@ -47,3 +47,14 @@ export function simulateOtherUser(fileId: string, user: string, change: (file: {
   s.files[fileId] = { content: JSON.stringify(file), version: f.version + 1, user }
   write(s)
 }
+
+/** Test-only file store for attachments: names and sizes are kept, the content is not. */
+export function fakeFiles(): import('./drive').FilesApi {
+  return {
+    async dataFolder() { return 'fake-folder' },
+    async upload(_parentId, name, file) {
+      return { fileId: `fake-file-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`, name, mimeType: file.type || 'application/octet-stream', size: file.size }
+    },
+    async trash() { /* nothing to delete */ },
+  }
+}
