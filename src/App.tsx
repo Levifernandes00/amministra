@@ -539,7 +539,10 @@ function App() {
   const archiveImport = (file: File, importId: string, date?: string) => {
     if (!files.available) return
     files.upload({ file, target: 'import', targetId: importId, label: 'importazione', folderKey: date || '' })
-      .then(attachment => { addAttachment(attachment); notify(`“${file.name}” salvato su Google Drive`) })
+      .then(attachment => {
+        addAttachment(attachment)
+        notify(`“${file.name}” salvato su Google Drive${attachment.folder.length ? ` in ${attachment.folder.join('/')}` : ' (cartella principale)'}`)
+      })
       .catch(e => notify(`File importato, ma non salvato su Drive: ${fileError(e)}`))
   }
   // Back from Google's sign-in page: reopen the Drive window at "create / open file".
@@ -1126,6 +1129,7 @@ function AttachmentsModal({ context, files, connected, list, onUpload, onReplace
             <span>Per salvare file serve un permesso in più: scegli una volta la cartella “Amministra” (quella con il file dei dati).</span>
             <button className="primary" type="button" disabled={files.busy} onClick={authorize}>Scegli la cartella</button>
           </div>}
+          {files.folderNotice && <div className="balance-note warn attach-authorize"><span>{files.folderNotice}</span></div>}
           <div className={cn('dropzone compact', dragging && 'dragging')} onDragOver={e => { e.preventDefault(); setDragging(true) }} onDragLeave={() => setDragging(false)}
             onDrop={e => { e.preventDefault(); setDragging(false); choose(e.dataTransfer.files) }} onClick={() => !files.busy && input.current?.click()}>
             <input ref={input} type="file" multiple hidden onChange={(e: ChangeEvent<HTMLInputElement>) => { choose(e.target.files); e.target.value = '' }}/>

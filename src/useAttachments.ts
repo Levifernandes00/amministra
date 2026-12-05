@@ -29,6 +29,18 @@ async function postJson(url: string, body: unknown) {
   return res.json().catch(() => null) as Promise<Record<string, unknown> | null>
 }
 
+const NOTICE_LOCAL = 'File salvato nella cartella principale: le sottocartelle si creano solo sul sito (Vercel), non in locale.'
+
+/** Explains why /api/files/organize did not move the file. */
+function organizeNotice(result: Record<string, unknown> | null) {
+  const base = 'File salvato nella cartella principale “Amministra”, non nella sottocartella: '
+  if (!result) return base + 'il server non ha risposto.'
+  if (result.reason === 'not_configured') return base + 'su Vercel manca GOOGLE_SERVICE_ACCOUNT_JSON (la service account che crea le cartelle).'
+  if (result.reason === 'not_shared') return base + 'la cartella non è condivisa come Editor con l\'e-mail della service account.'
+  if (result.error === 'forbidden') return base + 'il server non riconosce la cartella (controlla AMMINISTRA_DRIVE_FOLDER_ID).'
+  return base + String(result.message || result.error || 'errore sconosciuto') + '.'
+}
+
 const uid = () => `att-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
 
 export type UploadRequest = {
@@ -57,6 +69,8 @@ export function useAttachments(params: {
   }, [dataFileId, folderId, onFolderId])
   const [busy, setBusy] = useState(false)
   const [needFolder, setNeedFolder] = useState(false)
+  /** Why the last file stayed at the top of the folder instead of its subfolder ('' when it was moved). */
+  const [folderNotice, setFolderNotice] = useState('')
 
   const upload = useCallback(async (req: UploadRequest): Promise<Attachment> => {
     if (!connected || !dataFileId) throw new Error('Collega Google Drive (icona della nuvola) per salvare i file.')
@@ -81,7 +95,9 @@ export function useAttachments(params: {
       if (mode === 'server') {
         const result = await postJson('/api/files/organize', { dataFileId, fileId: uploaded.fileId, folder: wanted }).catch(() => null)
         if (result?.organized) folder = wanted
+        setFolderNotice(result?.organized ? '' : organizeNotice(result))
       } else if (mode === 'fake') folder = wanted
+      else setFolderNotice(NOTICE_LOCAL)
       return {
         id: uid(), fileId: uploaded.fileId, name: uploaded.name, originalName: req.file.name, mimeType: uploaded.mimeType,
         size: uploaded.size, target: req.target, targetId: req.targetId, folder, createdBy: user || 'Utente', createdAt: new Date().toISOString(),
@@ -123,7 +139,7 @@ export function useAttachments(params: {
     return ok
   }, [rootFolder])
 
-  return { available: connected && Boolean(dataFileId), busy, needFolder, upload, discard, authorizeFolder }
+  return { available: connected && Boolean(dataFileId), busy, needFolder, folderNotice, upload, discard, authorizeFolder }
 }
 
 export type AttachmentsApi = ReturnType<typeof useAttachments>
