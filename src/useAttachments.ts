@@ -47,8 +47,8 @@ export type UploadRequest = {
   file: File
   target: AttachmentTarget
   targetId: string
-  /** Short text for the file name, e.g. the supplier or the movement description. */
-  label: string
+  /** Text for the file name: the church and voce, or the supplier, or the movement description. */
+  label: string | string[]
   /** Decides the subfolder: a date for movements and imports, a name for suppliers and meters. */
   folderKey: string
 }

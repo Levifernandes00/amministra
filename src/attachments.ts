@@ -44,11 +44,16 @@ function splitExt(name: string) {
   return { base: name.slice(0, at), ext: name.slice(at + 1).toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 8) }
 }
 
-/** "2026-12-05_<label>_<original>.pdf" — sortable by date and readable in Drive. */
-export function attachmentFileName(originalName: string, label: string, date = new Date()) {
+/**
+ * "2026-12-05_<chiesa>_<voce>_<original>.pdf" — sortable by date and readable in Drive.
+ * `label` is one text or several (church, voce…); empty parts are left out.
+ */
+export function attachmentFileName(originalName: string, label: string | string[], date = new Date()) {
   const { base, ext } = splitExt(originalName)
   const day = date.toISOString().slice(0, 10)
-  return `${day}_${sanitizePart(label)}_${sanitizePart(base, 60)}${ext ? `.${ext}` : ''}`
+  const parts = (Array.isArray(label) ? label : [label]).map(p => String(p || '').trim()).filter(Boolean)
+  const middle = (parts.length ? parts : ['file']).map(p => sanitizePart(p, parts.length > 1 ? 35 : 40))
+  return [day, ...middle, sanitizePart(base, 60)].join('_') + (ext ? `.${ext}` : '')
 }
 
 /** "YYYY-MM" from the app's dates ("05/12/2026", "2026-12-05"); falls back to today. */

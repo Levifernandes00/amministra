@@ -66,7 +66,7 @@ type DataState = {
   driveFolders?: Record<string, string> // its subfolders by path ("Allegati/Movimenti/2026-12" → folder id)
 }
 /** What the attachments window is about. */
-type AttachContext = { target: AttachmentTarget; targetId: string; title: string; subtitle: string; label: string; folderKey: string }
+type AttachContext = { target: AttachmentTarget; targetId: string; title: string; subtitle: string; label: string | string[]; folderKey: string }
 const defaultOpeningDate = '2026-01-01'
 /** What completeness and splits need to look up. */
 type Lookup = Pick<DataState, 'categories' | 'groups' | 'churches'> & { txById: Map<string, PosTransaction> }
@@ -704,6 +704,12 @@ function App() {
     for (const a of data.attachments || []) count.set(`${a.target}:${a.targetId}`, (count.get(`${a.target}:${a.targetId}`) || 0) + 1)
     return count
   }, [data.attachments])
+  const churchOf = (id: string) => data.churches.find(c => c.id === id)?.name || ''
+  /** File name parts for a movement's attachment: its church and voce (when set), else the bank description. */
+  const movementFileLabel = (m: Movement) => {
+    const parts = [isSplit(m) ? '' : churchOf(m.churchId), m.categoryId ? categoryLabel(data, m.categoryId) : ''].filter(Boolean)
+    return parts.length ? parts : [m.description]
+  }
   const attachmentCount = (movementId: string) => attachmentCounts.get(`movement:${movementId}`) || 0
   const incoming = periodMovements.filter(m => m.direction === 'in').reduce((s, m) => s + m.amount, 0)
   const outgoing = periodMovements.filter(m => m.direction === 'out').reduce((s, m) => s + m.amount, 0)
@@ -920,7 +926,7 @@ function App() {
                     <button type="button" className="secondary attach-button" onClick={() => setAttachContext({
                       target: 'movement', targetId: m.id, title: 'Allegati del movimento',
                       subtitle: `${m.date} · ${m.description} · ${m.direction === 'in' ? '+' : '−'} ${euro.format(m.amount)}`,
-                      label: m.description, folderKey: bankDateISO(m.date) || m.date,
+                      label: movementFileLabel(m), folderKey: bankDateISO(m.date) || m.date,
                     })}><Icon name="clip" size={15}/>{attachmentCount(m.id) ? `Allegati (${attachmentCount(m.id)})` : 'Allega file'}</button>
                     <dl>
                       <div><dt>Data contabile</dt><dd>{m.date}</dd></div>
@@ -986,7 +992,7 @@ function App() {
       : page === 'report' ? <ReportPage data={data} lookup={lookup} onPieta={() => setPietaOpen(true)}/>
       : page === 'history' ? <HistoryPage history={drive.history} connected={drive.connected} onConnect={() => setDriveOpen(true)}/>
       : page === 'utilities' ? <UtilitiesPage data={data}
-        onAttach={u => setAttachContext({ target: 'utility', targetId: u.id, title: 'Documenti dell\'utenza', subtitle: `${u.code}${u.name ? ` · ${u.name}` : ''}`, label: u.code, folderKey: u.code })}
+        onAttach={u => setAttachContext({ target: 'utility', targetId: u.id, title: 'Documenti dell\'utenza', subtitle: `${u.code}${u.name ? ` · ${u.name}` : ''}`, label: [u.code, churchOf(u.churchId)], folderKey: u.code })}
         onAdd={code => setEditingUtility({ code })}
         onEdit={utility => setEditingUtility({ utility })}
         onDelete={utility => {
@@ -995,7 +1001,7 @@ function App() {
         }}
         onImport={() => setImportOpen(true)}/>
       : page === 'suppliers' ? <SuppliersPage data={data}
-        onAttach={s => setAttachContext({ target: 'supplier', targetId: s.id, title: 'Documenti del fornitore', subtitle: s.name, label: s.name, folderKey: s.name })}
+        onAttach={s => setAttachContext({ target: 'supplier', targetId: s.id, title: 'Documenti del fornitore', subtitle: s.name, label: [s.name, churchOf(s.churchId), categoryLabel(data, s.categoryId)], folderKey: s.name })}
         onAdd={() => setEditingSupplier({})}
         onEdit={supplier => setEditingSupplier({ supplier })}
         onDelete={deleteSupplier}
