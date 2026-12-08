@@ -2,7 +2,7 @@ import { ChangeEvent, DragEvent, Fragment, ReactNode, useCallback, useEffect, us
 import { HistoryEntry } from './merge'
 import { UtilityRow, isBillsCsv, isUtilitiesCsv, parseBillsCsv, parseUtilitiesCsv } from './bills'
 import { DriveStatus, useDriveSync } from './useDriveSync'
-import { Attachment, AttachmentTarget, attachmentsOf, driveFileUrl, formatBytes } from './attachments'
+import { Attachment, AttachmentTarget, attachmentFolder, attachmentsOf, driveFileUrl, driveFolderUrl, formatBytes } from './attachments'
 import { AttachmentsApi, useAttachments } from './useAttachments'
 import * as XLSX from 'xlsx'
 import {
@@ -1060,6 +1060,7 @@ function App() {
     })()}
     {editing && <EntityModal type={editing.type} entity={editing.entity} initialGroupId={editing.groupId} sectors={data.sectors} groups={data.groups} onClose={() => setEditing(null)} onSave={saveEntity}/>}
     {attachContext && <AttachmentsModal context={attachContext} files={files} connected={drive.connected}
+      folderId={data.driveFolders?.[attachmentFolder(attachContext.target, attachContext.folderKey).join('/')] || data.driveFolderId || ''}
       list={attachmentsOf(data.attachments, attachContext.target, attachContext.targetId)}
       onUpload={chosen => uploadAttachments(attachContext, chosen)}
       onReplace={(old, file) => replaceAttachment(attachContext, old, file)}
@@ -1110,8 +1111,8 @@ function AttachButton({ count, onClick }: { count: number; onClick: () => void }
   </button>
 }
 
-function AttachmentsModal({ context, files, connected, list, onUpload, onReplace, onRemove, onConnect, onClose }: {
-  context: AttachContext; files: AttachmentsApi; connected: boolean; list: Attachment[]
+function AttachmentsModal({ context, files, connected, folderId, list, onUpload, onReplace, onRemove, onConnect, onClose }: {
+  context: AttachContext; files: AttachmentsApi; connected: boolean; folderId: string; list: Attachment[]
   onUpload: (files: File[]) => void; onReplace: (old: Attachment, file: File) => void; onRemove: (a: Attachment) => void
   onConnect: () => void; onClose: () => void
 }) {
@@ -1167,7 +1168,10 @@ function AttachmentsModal({ context, files, connected, list, onUpload, onReplace
           {!list.length && <div className="empty-state"><Icon name="clip" size={26}/><strong>Nessun documento</strong><span>I file aggiunti qui si aprono con Google Drive.</span></div>}
         </div>
       </div>
-      <div className="modal-footer"><button className="secondary" onClick={onClose}>Chiudi</button></div>
+      <div className="modal-footer">
+        {connected && folderId && <a className="secondary button-link" href={driveFolderUrl(folderId)} target="_blank" rel="noreferrer"><Icon name="external" size={15}/>Apri la cartella su Drive</a>}
+        <button className="secondary" onClick={onClose}>Chiudi</button>
+      </div>
     </div>
   </div>
 }

@@ -450,3 +450,4 @@ h1 { font-size: 25px; }
 .row-actions .icon-link { width: 33px; height: 33px; display: grid; place-items: center; border-radius: 7px; color: #778680; }
 .row-actions .icon-link:hover { background: #edf2ef; color: #2a5b4c; }
 .info-box .primary { margin-top: 8px; }
+.button-link { text-decoration: none; }

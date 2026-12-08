@@ -82,6 +82,8 @@ export function attachmentFolder(target: AttachmentTarget, folderKey: string): s
 /** Only these first-level folders may be created by the server (see api/files/organize.ts). */
 export const TOP_FOLDERS = ['Allegati', 'Importati', 'Rimossi'] as const
 
+export const driveFolderUrl = (folderId: string) => `https://drive.google.com/drive/folders/${encodeURIComponent(folderId)}`
+
 export const driveFileUrl = (fileId: string) => `https://drive.google.com/file/d/${encodeURIComponent(fileId)}/view`
 
 export const attachmentsOf = (list: Attachment[] | undefined, target: AttachmentTarget, targetId: string) =>
