@@ -57,7 +57,10 @@ export function useAttachments(params: {
   dataFileId: string; connected: boolean; mode: 'server' | 'browser' | 'fake' | null; user: string
   /** Amministra folder id saved in the shared data (Drive may not tell others the data file's folder). */
   folderId: string; onFolderId: (id: string) => void
-  /** Subfolder ids by path ("Allegati/Movimenti/2026-12"), kept in the shared data so nobody creates duplicates. */
+  /**
+   * Subfolder ids by "<Amministra folder id>:<path>" ("…:Allegati/Movimenti/2026-12"), kept in the shared data so
+   * nobody creates duplicates. The folder id in the key makes old entries useless once the data file moves.
+   */
   folders: Record<string, string>; onFolder: (path: string, id: string) => void
 }) {
   const { dataFileId, connected, mode, user, folderId, onFolderId, folders, onFolder } = params
@@ -73,10 +76,13 @@ export function useAttachments(params: {
     try {
       for (const name of path) {
         built = built ? `${built}/${name}` : name
-        let id: string | undefined = folders[built]
+        const key = `${root}:${built}`
+        let id: string | undefined = folders[key]
+        // A remembered folder that was deleted on Drive (in the trash) is replaced by a new one.
+        if (id && await api.folderState(id) === 'trashed') id = undefined
         if (!id) {
           id = await api.findFolder(parent, name) || await api.createFolder(parent, name)
-          onFolder(built, id)
+          onFolder(key, id)
         }
         parent = id
       }
@@ -86,11 +92,15 @@ export function useAttachments(params: {
     }
   }, [folders, onFolder])
 
-  /** The folder that holds the data file: from the shared data, or asked to Drive and then saved there. */
+  /**
+   * The folder that holds the data file now. Asked to Drive first (the file may have been moved, or created again
+   * in a new folder); the id saved in the shared data is only for people to whom Drive does not tell it.
+   */
   const rootFolder = useCallback(async (api: FilesApi) => {
-    if (folderId) return folderId
-    const id = await api.dataFolder(dataFileId)
-    onFolderId(id)
+    let id = ''
+    try { id = await api.dataFolder(dataFileId) } catch (e) { if (!folderId) throw e }
+    if (!id) return folderId
+    if (id !== folderId) onFolderId(id)
     return id
   }, [dataFileId, folderId, onFolderId])
   const [busy, setBusy] = useState(false)

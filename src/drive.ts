@@ -252,6 +252,8 @@ export interface FilesApi {
   /** A folder with this name under `parentId` that this person can use with the app (null if none). */
   findFolder(parentId: string, name: string): Promise<string | null>
   createFolder(parentId: string, name: string): Promise<string>
+  /** 'trashed' for a folder in the Drive trash, 'ok' when usable, 'unknown' when the app cannot see it. */
+  folderState(folderId: string): Promise<'ok' | 'trashed' | 'unknown'>
   /** Moves one of this person's own files to the Drive trash. Throws for files uploaded by others. */
   trash(fileId: string): Promise<void>
 }
@@ -298,6 +300,15 @@ export const googleFiles: FilesApi = {
       body: JSON.stringify({ name, mimeType: 'application/vnd.google-apps.folder', parents: [parentId] }),
     })).json()
     return j.id
+  },
+  async folderState(folderId) {
+    try {
+      const j = await (await call(`${API}/files/${folderId}?supportsAllDrives=true&fields=trashed`)).json()
+      return j.trashed ? 'trashed' : 'ok'
+    } catch (e) {
+      if (e instanceof AuthError) throw e
+      return 'unknown'
+    }
   },
   async trash(fileId) {
     await call(`${API}/files/${fileId}?supportsAllDrives=true&fields=id`, {

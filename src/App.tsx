@@ -1060,7 +1060,7 @@ function App() {
     })()}
     {editing && <EntityModal type={editing.type} entity={editing.entity} initialGroupId={editing.groupId} sectors={data.sectors} groups={data.groups} onClose={() => setEditing(null)} onSave={saveEntity}/>}
     {attachContext && <AttachmentsModal context={attachContext} files={files} connected={drive.connected}
-      folderId={data.driveFolders?.[attachmentFolder(attachContext.target, attachContext.folderKey).join('/')] || data.driveFolderId || ''}
+      folderId={data.driveFolders?.[`${data.driveFolderId}:${attachmentFolder(attachContext.target, attachContext.folderKey).join("/")}`] || data.driveFolderId || ''}
       list={attachmentsOf(data.attachments, attachContext.target, attachContext.targetId)}
       onUpload={chosen => uploadAttachments(attachContext, chosen)}
       onReplace={(old, file) => replaceAttachment(attachContext, old, file)}
