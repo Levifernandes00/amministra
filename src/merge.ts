@@ -6,7 +6,7 @@ type Item = { id: string } & Record<string, unknown>
 type Doc = Record<string, unknown>
 
 /** Lists merged element by element. Everything else in the data is a single setting merged as a whole. */
-export const COLLECTIONS = ['churches', 'sectors', 'categories', 'groups', 'movements', 'imports', 'posTransactions', 'suppliers', 'utilities'] as const
+export const COLLECTIONS = ['churches', 'sectors', 'categories', 'groups', 'movements', 'imports', 'posTransactions', 'suppliers', 'utilities', 'attachments'] as const
 
 const same = (a: unknown, b: unknown) => a === b || JSON.stringify(a) === JSON.stringify(b)
 
@@ -93,6 +93,7 @@ export type HistoryDoc = Doc & {
   movements: HistoryMovement[]; imports: Array<Named & { count?: number }>; posTransactions: Item[]
   suppliers: Named[]
   utilities?: Array<Named & { code?: string }>
+  attachments?: Array<Item & { originalName?: string; name: string; target: string; targetId: string }>
 }
 
 /** Up to this many single-movement changes in one save are listed one by one; more become one summary line. */
@@ -153,6 +154,26 @@ export function describeChanges(before: HistoryDoc, after: HistoryDoc, user: str
   const billsAdded = newTx.length - posAdded
   if (posAdded) lines.push({ text: `Importate ${posAdded} transazioni POS` })
   if (billsAdded) lines.push({ text: `Importate ${billsAdded} fatture ESA (luce/gas)` })
+
+  // Files on Drive (attachments and imported files).
+  const fileNoun: Record<string, string> = { movement: 'al movimento', supplier: 'al fornitore', utility: "all'utenza", import: 'importato' }
+  const owner = (doc: HistoryDoc, target: string, id: string) => {
+    if (target === 'movement') { const m = doc.movements.find(x => x.id === id); return m ? ` ${label(m)}` : '' }
+    if (target === 'supplier') { const n = doc.suppliers.find(x => x.id === id)?.name; return n ? ` “${n}”` : '' }
+    if (target === 'utility') { const u = doc.utilities?.find(x => x.id === id); return u ? ` “${u.code || u.name}”` : '' }
+    return ''
+  }
+  const attBefore = new Map((before.attachments || []).map(a => [a.id, a]))
+  const attAfter = new Map((after.attachments || []).map(a => [a.id, a]))
+  for (const a of after.attachments || []) {
+    if (attBefore.has(a.id)) continue
+    const what = a.target === 'import' ? `File importato salvato su Drive: “${a.originalName || a.name}”` : `Allegato “${a.originalName || a.name}” aggiunto ${fileNoun[a.target] || ''}${owner(after, a.target, a.targetId)}`
+    lines.push({ text: what, ...(a.target === 'movement' ? { movementIds: [a.targetId] } : {}) })
+  }
+  for (const a of before.attachments || []) {
+    if (attAfter.has(a.id)) continue
+    lines.push({ text: `Allegato “${a.originalName || a.name}” rimosso${owner(before, a.target, a.targetId)}`, ...(a.target === 'movement' ? { movementIds: [a.targetId] } : {}) })
+  }
 
   // Registries: added / removed / renamed.
   const registries: Array<[keyof HistoryDoc, string]> = [['churches', 'Chiesa'], ['sectors', 'Settore'], ['categories', 'Voce'], ['groups', 'Gruppo'], ['suppliers', 'Fornitore'], ['utilities', 'Utenza']]

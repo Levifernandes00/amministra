@@ -2,7 +2,14 @@ import { ChangeEvent, DragEvent, Fragment, ReactNode, useCallback, useEffect, us
 import { HistoryEntry } from './merge'
 import { UtilityRow, isBillsCsv, isUtilitiesCsv, parseBillsCsv, parseUtilitiesCsv } from './bills'
 import { DriveStatus, useDriveSync } from './useDriveSync'
+import { Attachment, AttachmentTarget, attachmentFolder, attachmentsOf, driveFileUrl, driveFolderUrl, formatBytes } from './attachments'
+import { AttachmentsApi, useAttachments } from './useAttachments'
 import * as XLSX from 'xlsx'
+import { BalanceAnchor, isAnchor, periodBalances, readStatementHeader } from './statement'
+import {
+  PeriodValue, calendarDays, formatRange, lastDays, monthOf, monthTitle, periodDays, periodLabel, rangeLabel, rangeOf, shiftPeriod,
+  todayISO, weekOf,
+} from './period'
 import {
   PosAdjustment, PosTransaction, Utility, addDays, bankDateISO, billInfo, formatISO, isPosMovement, isSplit, labelBills,
   matchBillMovements, matchPosMovements, mergePosTransactions, payoutDate, posSplit, repairPosLinks, round2,
@@ -34,7 +41,11 @@ type Movement = {
   posChurchOverrides?: Record<string, string>
   posManual?: boolean
 }
-type ImportRecord = { id: string; name: string; month: string; count: number; createdAt: string }
+type ImportRecord = {
+  id: string; name: string; month: string; count: number; createdAt: string
+  // Bank statement header (when the file has it): account, booking days covered and the balances before/after them.
+  account?: string; from?: string; to?: string; openingBalance?: number; closingBalance?: number
+}
 type DataState = {
   churches: Entity[]
   sectors: Entity[]
@@ -59,7 +70,12 @@ type DataState = {
   pietaFund?: boolean // migration done: fund sector created, base = deposits + SumUp
   incomeVoci?: boolean // migration done: SumUp → POS and cash deposits → DEPOSITI on income without a voce
   supplierMatch?: boolean // migration done: code-only "voce only if" moved to the supplier's contract condition
+  attachments?: Attachment[] // files on Drive: attachments of movements, suppliers, meters, and imported files
+  driveFolderId?: string // the Drive folder that holds the shared data file (where attachments go)
+  driveFolders?: Record<string, string> // its subfolders by path ("Allegati/Movimenti/2026-12" → folder id)
 }
+/** What the attachments window is about. */
+type AttachContext = { target: AttachmentTarget; targetId: string; title: string; subtitle: string; label: string | string[]; folderKey: string }
 const defaultOpeningDate = '2026-01-01'
 /** What completeness and splits need to look up. */
 type Lookup = Pick<DataState, 'categories' | 'groups' | 'churches'> & { txById: Map<string, PosTransaction> }
@@ -248,11 +264,14 @@ function Icon({ name, size = 18 }: { name: string; size?: number }) {
     plus: <><path d="M12 5v14M5 12h14"/></>,
     file: <><path d="M6 2h8l4 4v16H6z"/><path d="M14 2v5h5M9 13h6M9 17h6"/></>,
     chevron: <path d="m9 18 6-6-6-6"/>,
+    calendar: <><rect x="3.5" y="5" width="17" height="15.5" rx="2"/><path d="M3.5 10h17M8 3v4M16 3v4"/></>,
     chart: <><path d="M4 20V10M10 20V4M16 20v-7M21 20H3"/></>,
     wallet: <><path d="M4 7h14a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a1 1 0 0 1-1-1V7Z"/><path d="M4 7l11-3v3M16 13.5h.01"/></>,
     cloud: <path d="M7 18h10a4 4 0 0 0 .5-7.97A6 6 0 0 0 6 9.5 4.25 4.25 0 0 0 7 18Z"/>,
     clock: <><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></>,
     bolt: <path d="M13 3 5 13.5h6L10 21l8-10.5h-6L13 3Z"/>,
+    clip: <path d="m20 11.5-8.3 8.3a5 5 0 0 1-7.1-7.1l8.6-8.6a3.3 3.3 0 0 1 4.7 4.7l-8.6 8.6a1.7 1.7 0 0 1-2.4-2.4l7.9-7.9"/>,
+    external: <><path d="M14 4h6v6M20 4l-9 9"/><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></>,
     receipt: <><path d="M6 3h12v18l-3-2-3 2-3-2-3 2V3Z"/><path d="M9 8h6M9 12h6M9 16h3"/></>,
   }
   return <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden>{paths[name]}</svg>
@@ -408,6 +427,7 @@ function migrate(data: DataState): DataState {
     pietaFund: true,
     posTransactions: repairPosLinks(movements, withGroups.posTransactions || []),
     utilities: withGroups.utilities || [],
+    attachments: withGroups.attachments || [],
   })
 }
 
@@ -490,6 +510,54 @@ function App() {
 
   const drive = useDriveSync({ data, applyRemote, dirtyRef, normalize: migrate, notify })
   const [driveOpen, setDriveOpen] = useState(false)
+  const files = useAttachments({
+    dataFileId: drive.fileId, connected: drive.connected, mode: drive.mode, user: drive.user,
+    folderId: data.driveFolderId || '',
+    onFolderId: id => setData(d => d.driveFolderId === id ? d : { ...d, driveFolderId: id }),
+    folders: data.driveFolders || {},
+    onFolder: (path, id) => setData(d => d.driveFolders?.[path] === id ? d : { ...d, driveFolders: { ...d.driveFolders, [path]: id } }),
+  })
+  const [attachContext, setAttachContext] = useState<AttachContext | null>(null)
+  const addAttachment = (attachment: Attachment) => setData(d => ({ ...d, attachments: [...(d.attachments || []), attachment] }))
+  const dropAttachment = (id: string) => setData(d => ({ ...d, attachments: (d.attachments || []).filter(a => a.id !== id) }))
+  const fileError = (e: unknown) => e instanceof Error ? e.message : 'Salvataggio su Drive non riuscito'
+
+  const uploadAttachments = async (context: AttachContext, chosen: File[]) => {
+    let saved = 0
+    for (const file of chosen) {
+      try {
+        addAttachment(await files.upload({ file, target: context.target, targetId: context.targetId, label: context.label, folderKey: context.folderKey }))
+        saved++
+      } catch (e) { notify(fileError(e)); break }
+    }
+    if (saved) notify(saved === 1 ? 'Allegato salvato su Google Drive' : `${saved} allegati salvati su Google Drive`)
+  }
+
+  /** Off the app's list; on Drive it goes to the trash, or to "Rimossi" when someone else uploaded it. */
+  const removeAttachment = async (attachment: Attachment, quiet = false) => {
+    dropAttachment(attachment.id)
+    const gone = await files.discard(attachment).catch(() => false)
+    if (!quiet) notify(gone ? 'Allegato rimosso' : 'Allegato tolto dall\'app: il file resta nella cartella su Drive')
+  }
+
+  const replaceAttachment = async (context: AttachContext, old: Attachment, file: File) => {
+    try {
+      addAttachment(await files.upload({ file, target: context.target, targetId: context.targetId, label: context.label, folderKey: context.folderKey }))
+    } catch (e) { notify(fileError(e)); return }
+    await removeAttachment(old, true)
+    notify('Allegato sostituito')
+  }
+
+  /** Keeps the original of every imported file on Drive (Importati/AAAA-MM), when Drive is connected. */
+  const archiveImport = (file: File, importId: string, date?: string) => {
+    if (!files.available) return
+    files.upload({ file, target: 'import', targetId: importId, label: 'importazione', folderKey: date || '' })
+      .then(attachment => {
+        addAttachment(attachment)
+        notify(`“${file.name}” salvato su Google Drive${attachment.folder.length ? ` in ${attachment.folder.join('/')}` : ' (cartella principale)'}`)
+      })
+      .catch(e => notify(`File importato, ma non salvato su Drive: ${fileError(e)}`))
+  }
   // Back from Google's sign-in page: reopen the Drive window at "create / open file".
   useEffect(() => { if (drive.afterLogin) setDriveOpen(true) }, [drive.afterLogin])
 
@@ -528,12 +596,23 @@ function App() {
     setCardSuggestion(null)
   }
 
-  // Months that have movements ("YYYY-MM"), most recent first; the page shows one month or all.
-  const months = useMemo(() => [...new Set(data.movements.map(m => bankDateISO(m.date).slice(0, 7)).filter(Boolean))].sort().reverse(), [data.movements])
-  const [periodChoice, setPeriodChoice] = useState<string>('')
-  const period = periodChoice === 'all' || months.includes(periodChoice) ? periodChoice : months[0] || 'all'
-  const periodMovements = useMemo(() => period === 'all' ? data.movements
-    : data.movements.filter(m => bankDateISO(m.date).startsWith(period)), [data.movements, period])
+  // The page shows a month (default: the latest with movements), a week, a custom range or everything.
+  const period = usePeriod(data.movements, true)
+  const { from: periodFrom, to: periodTo } = period.range
+  const periodAll = period.value.kind === 'all'
+  // Oldest day first (ascending), whatever order the statements were imported in.
+  // The sort is stable: movements of the same day keep the order of their file.
+  const periodMovements = useMemo(() => (periodAll ? data.movements : data.movements.filter(m => {
+    const day = bankDateISO(m.date)
+    return day >= periodFrom && day <= periodTo
+  })).map(m => ({ m, day: bankDateISO(m.date) })).sort((a, b) => a.day.localeCompare(b.day)).map(x => x.m),
+  [data.movements, periodAll, periodFrom, periodTo])
+  // Account balance at the start and end of the period, from the imported statements' "Saldo iniziale".
+  const statements = useMemo(() => data.imports.filter(i => i.id !== 'demo' && isAnchor(i)) as BalanceAnchor[], [data.imports])
+  const flows = useMemo(() => data.movements.filter(m => m.importId !== 'demo')
+    .map(m => ({ date: bankDateISO(m.date), amount: m.amount, direction: m.direction })).filter(f => f.date), [data.movements])
+  const balances = useMemo(() => period.valid ? periodBalances(periodFrom, periodTo, statements, flows) : null,
+    [period.valid, periodFrom, periodTo, statements, flows])
 
   const filtered = useMemo(() => periodMovements.filter(m => {
     const text = `${m.description} ${m.detail}`.toLowerCase()
@@ -641,16 +720,20 @@ function App() {
       updateMovement(movement.id, { posAdjustments: (movement.posAdjustments || []).map(a => a.id === id ? { ...a, churchId } : a) })
     }
   }
+  const attachmentCounts = useMemo(() => {
+    const count = new Map<string, number>()
+    for (const a of data.attachments || []) count.set(`${a.target}:${a.targetId}`, (count.get(`${a.target}:${a.targetId}`) || 0) + 1)
+    return count
+  }, [data.attachments])
+  const churchOf = (id: string) => data.churches.find(c => c.id === id)?.name || ''
+  /** File name parts for a movement's attachment: its church and voce (when set), else the bank description. */
+  const movementFileLabel = (m: Movement) => {
+    const parts = [isSplit(m) ? '' : churchOf(m.churchId), m.categoryId ? categoryLabel(data, m.categoryId) : ''].filter(Boolean)
+    return parts.length ? parts : [m.description]
+  }
+  const attachmentCount = (movementId: string) => attachmentCounts.get(`movement:${movementId}`) || 0
   const incoming = periodMovements.filter(m => m.direction === 'in').reduce((s, m) => s + m.amount, 0)
   const outgoing = periodMovements.filter(m => m.direction === 'out').reduce((s, m) => s + m.amount, 0)
-  const monthLabel = (ym: string) => ym === 'all' ? 'Tutti i mesi' : monthName(Number(ym.slice(0, 4)), Number(ym.slice(5, 7)))
-  /** Arrows move between months that have movements ("next" = more recent). */
-  const stepPeriod = (delta: 1 | -1) => {
-    const at = months.indexOf(period)
-    if (at < 0) return
-    const next = months[at - delta]
-    if (next) setPeriodChoice(next)
-  }
 
   const saveEntity = (name: string, linkId?: string, cards: string[] = []) => {
     if (!editing || !name.trim()) return
@@ -755,14 +838,7 @@ function App() {
         <div className="mobile-brand"><div className="brand-mark"><Icon name="grid" size={16}/></div>Amministra</div>
         {page === 'movements' && <div className="period">
           <span>Periodo</span>
-          <div className="period-picker">
-            <button type="button" title="Mese precedente" disabled={period === 'all' || months.indexOf(period) >= months.length - 1} onClick={() => stepPeriod(-1)}><Icon name="chevron" size={15}/></button>
-            <select value={period} onChange={e => setPeriodChoice(e.target.value)} aria-label="Periodo">
-              {months.map(ym => <option key={ym} value={ym}>{monthLabel(ym)}</option>)}
-              <option value="all">Tutti i mesi</option>
-            </select>
-            <button type="button" title="Mese successivo" disabled={period === 'all' || months.indexOf(period) <= 0} onClick={() => stepPeriod(1)}><Icon name="chevron" size={15}/></button>
-          </div>
+          <PeriodPicker period={period} statements={statements} compact/>
         </div>}
         <button className={cn('drive-top', drive.status)} title={driveStatusTitle(drive.status, drive.connected)} onClick={() => setDriveOpen(true)}><Icon name="cloud" size={17}/></button>
         <button className="primary" onClick={() => setImportOpen(true)}><Icon name="upload" size={17}/> Importa estratto</button>
@@ -778,10 +854,11 @@ function App() {
         </section>
 
         <section className="stats">
-          <Stat label="Movimenti" value={String(periodMovements.length)} note={`${periodMovements.length - done} da completare`} tone="neutral"/>
+          <Stat label="Saldo iniziale" value={balances ? euro.format(balances.opening) : '—'} tone="neutral" {...balanceNote(balances, 'opening', periodFrom)}/>
           <Stat label="Entrate" value={euro.format(incoming)} note={`${periodMovements.filter(m => m.direction === 'in').length} operazioni`} tone="green"/>
           <Stat label="Uscite" value={euro.format(outgoing)} note={`${periodMovements.filter(m => m.direction === 'out').length} operazioni`} tone="red"/>
-          <Stat label="Saldo periodo" value={euro.format(incoming - outgoing)} note="Entrate meno uscite" tone="blue"/>
+          <Stat label="Saldo finale" value={balances ? euro.format(balances.closing) : '—'} tone="blue" {...balanceNote(balances, 'closing', periodTo, incoming - outgoing)}/>
+          <Stat label="Movimenti" value={String(periodMovements.length)} note={`${periodMovements.length - done} da completare`} tone="neutral"/>
         </section>
 
         <section className="table-card">
@@ -823,7 +900,7 @@ function App() {
                   <td className="date-cell">{m.date}</td>
                   <td><button type="button" className="description" aria-expanded={open} onClick={() => toggleExpanded(m.id)}
                     title={[m.description, m.detail].filter(Boolean).join('\n')}>
-                    <span className="description-text"><strong>{m.description}</strong><span>{m.detail}</span></span>
+                    <span className="description-text"><strong>{m.description}{attachmentCount(m.id) > 0 && <span className="clip-badge" title="Allegati su Google Drive"><Icon name="clip" size={12}/>{attachmentCount(m.id)}</span>}</strong><span>{m.detail}</span></span>
                     <span className="description-chevron"><Icon name="chevron" size={14}/></span>
                   </button></td>
                   <td className={cn('amount', m.direction === 'in' ? 'positive' : 'negative')}>{m.direction === 'in' ? '+' : '−'} {euro.format(m.amount)}
@@ -853,6 +930,11 @@ function App() {
                   <div className={cn('detail-panel', m.direction === 'in' ? 'in' : 'out')}>
                     <strong>{highlightCards(m.description)}</strong>
                     {m.detail ? <p>{highlightCards(m.detail)}</p> : <p className="muted">Nessun dettaglio nell'estratto.</p>}
+                    <button type="button" className="secondary attach-button" onClick={() => setAttachContext({
+                      target: 'movement', targetId: m.id, title: 'Allegati del movimento',
+                      subtitle: `${m.date} · ${m.description} · ${m.direction === 'in' ? '+' : '−'} ${euro.format(m.amount)}`,
+                      label: movementFileLabel(m), folderKey: bankDateISO(m.date) || m.date,
+                    })}><Icon name="clip" size={15}/>{attachmentCount(m.id) ? `Allegati (${attachmentCount(m.id)})` : 'Allega file'}</button>
                     <dl>
                       <div><dt>Data contabile</dt><dd>{m.date}</dd></div>
                       <div><dt>Data valuta</dt><dd>{m.valueDate || '—'}</dd></div>
@@ -917,6 +999,7 @@ function App() {
       : page === 'report' ? <ReportPage data={data} lookup={lookup} onPieta={() => setPietaOpen(true)}/>
       : page === 'history' ? <HistoryPage history={drive.history} connected={drive.connected} onConnect={() => setDriveOpen(true)}/>
       : page === 'utilities' ? <UtilitiesPage data={data}
+        onAttach={u => setAttachContext({ target: 'utility', targetId: u.id, title: 'Documenti dell\'utenza', subtitle: `${u.code}${u.name ? ` · ${u.name}` : ''}`, label: [u.code, churchOf(u.churchId)], folderKey: u.code })}
         onAdd={code => setEditingUtility({ code })}
         onEdit={utility => setEditingUtility({ utility })}
         onDelete={utility => {
@@ -925,6 +1008,7 @@ function App() {
         }}
         onImport={() => setImportOpen(true)}/>
       : page === 'suppliers' ? <SuppliersPage data={data}
+        onAttach={s => setAttachContext({ target: 'supplier', targetId: s.id, title: 'Documenti del fornitore', subtitle: s.name, label: [s.name, churchOf(s.churchId), categoryLabel(data, s.categoryId)], folderKey: s.name })}
         onAdd={() => setEditingSupplier({})}
         onEdit={supplier => setEditingSupplier({ supplier })}
         onDelete={deleteSupplier}
@@ -941,7 +1025,7 @@ function App() {
       : <RegistryPage type={page} data={data} lookup={lookup} onAdd={() => setEditing({ type: page })} onEdit={entity => setEditing({ type: page, entity })} onDelete={entity => deleteEntity(page, entity)}/>}
     </main>
 
-    {importOpen && <ImportModal onClose={() => setImportOpen(false)} onImportPos={importPos} onImportBills={importBills} onImportUtilities={importUtilities} onImport={(movements, record) => {
+    {importOpen && <ImportModal onClose={() => setImportOpen(false)} onArchive={archiveImport} archiving={files.available} onImportPos={importPos} onImportBills={importBills} onImportUtilities={importUtilities} onImport={(movements, record) => {
       const kept = data.movements.filter(m => m.importId !== 'demo')
       const merged = mergeImported(kept, movements)
       const sumup = matchPosMovements(merged.added, data.posTransactions)
@@ -956,15 +1040,25 @@ function App() {
       const filled = supplied.filled + income.filled
       const skipped = merged.skipped
       setImportOpen(false)
-      if (!added.length) { notify('Nessun movimento nuovo: tutte le righe erano già presenti'); return }
+      // Show what the file covers: the statement's own days, or the month of its first new movement.
+      const firstDay = bankDateISO((added[0] || movements[0]).date)
+      if (record.from && record.to) period.set(rangeOf(record.from, record.to))
+      else if (firstDay) period.set(monthOf(firstDay))
+      if (!added.length) {
+        // Nothing new, but the statement's balances are still useful (once per account and period).
+        const known = data.imports.some(i => i.from === record.from && i.to === record.to && (i.account || '') === (record.account || ''))
+        if (isAnchor(record) && !known) {
+          setData(d => ({ ...d, imports: [{ ...record, count: 0 }, ...d.imports.filter(i => i.id !== 'demo')] }))
+          notify('Nessun movimento nuovo: salvati solo i saldi dell’estratto')
+        } else notify('Nessun movimento nuovo: tutte le righe erano già presenti')
+        return
+      }
       setData(d => ({
         ...d,
         movements: [...added, ...d.movements.filter(m => m.importId !== 'demo')],
         imports: [{ ...record, count: added.length }, ...d.imports.filter(i => i.id !== 'demo')],
         posTransactions: pos.transactions,
       }))
-      const importedMonth = bankDateISO(added[0].date).slice(0, 7)
-      if (importedMonth) setPeriodChoice(importedMonth)
       notify([
         `${added.length} movimenti importati`,
         skipped && `${skipped} doppioni ignorati`,
@@ -982,6 +1076,16 @@ function App() {
         onClose={() => setAdjusting(null)} onSave={(txIds, adjustments) => savePosAdjust(movement.id, txIds, adjustments)}/>
     })()}
     {editing && <EntityModal type={editing.type} entity={editing.entity} initialGroupId={editing.groupId} sectors={data.sectors} groups={data.groups} onClose={() => setEditing(null)} onSave={saveEntity}/>}
+    {attachContext && <AttachmentsModal context={attachContext} files={files} connected={drive.connected}
+      folderId={data.driveFolders?.[`${data.driveFolderId}:${attachmentFolder(attachContext.target, attachContext.folderKey).join("/")}`] || data.driveFolderId || ''}
+      list={attachmentsOf(data.attachments, attachContext.target, attachContext.targetId)}
+      onUpload={chosen => uploadAttachments(attachContext, chosen)}
+      onReplace={(old, file) => replaceAttachment(attachContext, old, file)}
+      onRemove={attachment => {
+        if (window.confirm(`Rimuovere “${attachment.originalName || attachment.name}”?`)) removeAttachment(attachment)
+      }}
+      onConnect={() => { setAttachContext(null); setDriveOpen(true) }}
+      onClose={() => setAttachContext(null)}/>}
     {driveOpen && <DriveModal drive={drive} onClose={() => { setDriveOpen(false); drive.clearAfterLogin() }}/>}
     {pietaOpen && <PietaModal data={data} onClose={() => setPietaOpen(false)} onSave={patch => {
       setData(d => ({ ...d, ...patch }))
@@ -1018,8 +1122,92 @@ function App() {
   </div>
 }
 
-function Stat({ label, value, note, tone }: { label: string; value: string; note: string; tone: string }) {
-  return <div className="stat-card"><div className={cn('stat-dot', tone)}/><div><span>{label}</span><strong>{value}</strong><small>{note}</small></div></div>
+function AttachButton({ count, onClick }: { count: number; onClick: () => void }) {
+  return <button title={count ? `${count} documenti su Google Drive` : 'Allega documenti'} className={cn('attach-count', count > 0 && 'has')} onClick={onClick}>
+    <Icon name="clip" size={17}/>{count > 0 && <span>{count}</span>}
+  </button>
+}
+
+function AttachmentsModal({ context, files, connected, folderId, list, onUpload, onReplace, onRemove, onConnect, onClose }: {
+  context: AttachContext; files: AttachmentsApi; connected: boolean; folderId: string; list: Attachment[]
+  onUpload: (files: File[]) => void; onReplace: (old: Attachment, file: File) => void; onRemove: (a: Attachment) => void
+  onConnect: () => void; onClose: () => void
+}) {
+  const input = useRef<HTMLInputElement>(null)
+  const replaceInput = useRef<HTMLInputElement>(null)
+  const [replacing, setReplacing] = useState<Attachment | null>(null)
+  const [dragging, setDragging] = useState(false)
+  const [error, setError] = useState('')
+  const choose = (chosen: FileList | null) => { if (chosen?.length) onUpload([...chosen]) }
+  const authorize = async () => {
+    setError('')
+    try { await files.authorizeFolder() } catch (e) { setError(e instanceof Error ? e.message : 'Autorizzazione non riuscita') }
+  }
+  const when = (iso: string) => new Date(iso).toLocaleString('it-IT', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' })
+  return <div className="modal-backdrop" onMouseDown={e => e.target === e.currentTarget && onClose()}>
+    <div className="modal">
+      <div className="modal-header"><div><span>GOOGLE DRIVE</span><h2>{context.title}</h2><p>{context.subtitle}</p></div><button onClick={onClose}><Icon name="close"/></button></div>
+      <div className="modal-body">
+        {!connected ? <div className="info-box"><Icon name="cloud" size={17}/><div><strong>Google Drive non collegato</strong>
+          <span>I documenti vengono salvati nella cartella “Amministra” su Drive, accanto ai dati. Collega Drive per usarli.</span>
+          <button className="primary" type="button" onClick={onConnect}>Collega Google Drive</button></div></div>
+        : <>
+          {files.needFolder && <div className="balance-note warn attach-authorize">
+            <span>Per salvare file serve un permesso in più: scegli una volta la cartella “Amministra” (quella con il file dei dati).</span>
+            <button className="primary" type="button" disabled={files.busy} onClick={authorize}>Scegli la cartella</button>
+          </div>}
+          {files.folderNotice && <div className="balance-note warn attach-authorize"><span>{files.folderNotice}</span></div>}
+          <div className={cn('dropzone compact', dragging && 'dragging')} onDragOver={e => { e.preventDefault(); setDragging(true) }} onDragLeave={() => setDragging(false)}
+            onDrop={e => { e.preventDefault(); setDragging(false); choose(e.dataTransfer.files) }} onClick={() => !files.busy && input.current?.click()}>
+            <input ref={input} type="file" multiple hidden onChange={(e: ChangeEvent<HTMLInputElement>) => { choose(e.target.files); e.target.value = '' }}/>
+            <div className="upload-icon"><Icon name={files.busy ? 'cloud' : 'upload'} size={22}/></div>
+            <strong>{files.busy ? 'Salvataggio su Drive…' : 'Trascina qui i file o clicca per sceglierli'}</strong>
+            <small>PDF, foto, fogli di calcolo · massimo 25 MB per file</small>
+          </div>
+          <input ref={replaceInput} type="file" hidden onChange={(e: ChangeEvent<HTMLInputElement>) => {
+            const file = e.target.files?.[0]
+            if (file && replacing) onReplace(replacing, file)
+            setReplacing(null); e.target.value = ''
+          }}/>
+        </>}
+        {error && <div className="error-box">{error}</div>}
+        <div className="attach-list">
+          {list.map(a => <div className="attach-row" key={a.id}>
+            <div className="entity-icon"><Icon name="file"/></div>
+            <div className="entity-name"><strong title={a.name}>{a.originalName || a.name}</strong>
+              <span>{formatBytes(a.size)} · {a.createdBy} · {when(a.createdAt)}{a.folder.length ? ` · ${a.folder.join(' / ')}` : ''}</span></div>
+            <div className="row-actions">
+              <a className="icon-link" title="Apri su Google Drive" href={driveFileUrl(a.fileId)} target="_blank" rel="noreferrer"><Icon name="external" size={17}/></a>
+              {connected && <button title="Sostituisci con un altro file" disabled={files.busy} onClick={() => { setReplacing(a); replaceInput.current?.click() }}><Icon name="upload" size={17}/></button>}
+              <button title="Rimuovi" className="danger" disabled={files.busy} onClick={() => onRemove(a)}><Icon name="trash" size={17}/></button>
+            </div>
+          </div>)}
+          {!list.length && <div className="empty-state"><Icon name="clip" size={26}/><strong>Nessun documento</strong><span>I file aggiunti qui si aprono con Google Drive.</span></div>}
+        </div>
+      </div>
+      <div className="modal-footer">
+        {connected && folderId && <a className="secondary button-link" href={driveFolderUrl(folderId)} target="_blank" rel="noreferrer"><Icon name="external" size={15}/>Apri la cartella su Drive</a>}
+        <button className="secondary" onClick={onClose}>Chiudi</button>
+      </div>
+    </div>
+  </div>
+}
+
+function Stat({ label, value, note, tone, noteTone, title }: { label: string; value: string; note: string; tone: string; noteTone?: 'ok' | 'bad'; title?: string }) {
+  return <div className="stat-card" title={title}><div className={cn('stat-dot', tone)}/><div><span>{label}</span><strong>{value}</strong><small className={noteTone}>{note}</small></div></div>
+}
+
+/** Note under "Saldo iniziale/finale": the check against the statement of exactly this period, or where it comes from. */
+function balanceNote(b: ReturnType<typeof periodBalances>, which: 'opening' | 'closing', day: string, change?: number) {
+  if (!b) return { note: 'Importa un estratto con il saldo iniziale', title: 'Il saldo si calcola dal “Saldo iniziale” scritto in testa al file della banca.' }
+  const diff = which === 'opening' ? b.statement?.openingDiff : b.statement?.closingDiff
+  const at = which === 'opening' ? `al ${formatISO(day)} (inizio giornata)` : `al ${formatISO(day)} (fine giornata)`
+  if (diff !== undefined) {
+    return diff === 0
+      ? { note: '✓ Uguale all’estratto', noteTone: 'ok' as const, title: `${b.statement!.name}: saldo ${at}` }
+      : { note: `Differenza con l’estratto: ${euro.format(diff)}`, noteTone: 'bad' as const, title: `${b.statement!.name}: saldo ${at}` }
+  }
+  return { note: change === undefined ? `Saldo ${at}` : `Variazione ${change >= 0 ? '+' : ''}${euro.format(change)}`, title: `Saldo ${at}, calcolato dagli estratti importati` }
 }
 
 function RegistryPage({ type, data, lookup, onAdd, onEdit, onDelete }: {
@@ -1235,42 +1423,129 @@ function HistoryPage({ history, connected, onConnect }: { history: HistoryEntry[
   </>
 }
 
-const monthName = (year: number, month: number) =>
-  new Intl.DateTimeFormat('it-IT', { month: 'long', year: 'numeric' }).format(new Date(year, month - 1, 1)).replace(/^./, x => x.toUpperCase())
-
-/** Month (with arrows) or custom from/to period, shared by the Saldi and Report pages. */
-function usePeriod(movements: Movement[]) {
-  const latest = useMemo(() => movements.map(m => bankDateISO(m.date)).filter(Boolean).sort().at(-1) || new Date().toISOString().slice(0, 10), [movements])
-  const [mode, setMode] = useState<'month' | 'custom'>('month')
-  const [ym, setYm] = useState(() => ({ year: Number(latest.slice(0, 4)), month: Number(latest.slice(5, 7)) }))
-  const [custom, setCustom] = useState(() => monthRange(Number(latest.slice(0, 4)), Number(latest.slice(5, 7))))
-  const range = mode === 'month' ? monthRange(ym.year, ym.month) : custom
-  const shiftMonth = (delta: number) => setYm(({ year, month }) => {
-    const n = year * 12 + (month - 1) + delta
-    return { year: Math.floor(n / 12), month: (n % 12) + 1 }
-  })
+/** Period shared by Movimenti (which can also show everything), Saldi and Report. */
+function usePeriod(movements: Movement[], allowAll = false) {
+  const days = useMemo(() => new Set(movements.map(m => bankDateISO(m.date)).filter(Boolean)), [movements])
+  const sorted = useMemo(() => [...days].sort(), [days])
+  const latest = sorted.at(-1) || todayISO()
+  const first = sorted[0] || latest
+  const [chosen, setChosen] = useState<PeriodValue | null>(null)
+  const value: PeriodValue = chosen && (allowAll || chosen.kind !== 'all') ? chosen : monthOf(latest)
+  const range = value.kind === 'all' ? { from: first, to: latest } : { from: value.from, to: value.to }
   const valid = Boolean(range.from && range.to && range.from <= range.to)
-  const label = mode === 'month' ? monthName(ym.year, ym.month) : `${formatISO(range.from)} – ${formatISO(range.to)}`
-  return { mode, setMode, ym, custom, setCustom, range, shiftMonth, valid, label }
+  return { value, set: setChosen, range, valid, label: periodLabel(value), days, latest, allowAll }
 }
 type Period = ReturnType<typeof usePeriod>
 
-function PeriodPicker({ period }: { period: Period }) {
-  const { mode, setMode, ym, custom, setCustom, shiftMonth } = period
-  return <>
-    <div className="kind-toggle" role="radiogroup" aria-label="Tipo di periodo">
-      <button role="radio" aria-checked={mode === 'month'} className={cn('both', mode === 'month' && 'active')} onClick={() => setMode('month')}>Mese</button>
-      <button role="radio" aria-checked={mode === 'custom'} className={cn('both', mode === 'custom' && 'active')} onClick={() => setMode('custom')}>Personalizzato</button>
+const PERIOD_PRESETS: Array<{ kind: PeriodValue['kind']; label: string }> = [
+  { kind: 'month', label: 'Mese' },
+  { kind: 'week', label: 'Settimana' },
+  { kind: 'last7', label: 'Ultimi 7 giorni' },
+  { kind: 'custom', label: 'Personalizzato' },
+  { kind: 'all', label: 'Tutti i movimenti' },
+]
+
+/** Arrows + a button that opens presets and an Italian range calendar. */
+function PeriodPicker({ period, statements = [], compact }: { period: Period; statements?: BalanceAnchor[]; compact?: boolean }) {
+  const { value, set, range, latest, allowAll } = period
+  const [open, setOpen] = useState(false)
+  const [customHint, setCustomHint] = useState(false)
+  const box = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if (!open) return
+    const down = (e: MouseEvent) => { if (!box.current?.contains(e.target as Node)) setOpen(false) }
+    const key = (e: KeyboardEvent) => { if (e.key === 'Escape') setOpen(false) }
+    document.addEventListener('mousedown', down)
+    document.addEventListener('keydown', key)
+    return () => { document.removeEventListener('mousedown', down); document.removeEventListener('keydown', key) }
+  }, [open])
+  useEffect(() => { if (!open) setCustomHint(false) }, [open])
+  const pick = (p: PeriodValue) => { set(p); setOpen(false) }
+  // Day the presets start from: the latest movement when it is in the period shown, else the period's last day.
+  const focus = value.kind === 'all' || (latest >= range.from && latest <= range.to) ? latest : range.to
+  const preset = (kind: PeriodValue['kind']) => {
+    if (kind === 'month') pick(monthOf(focus))
+    else if (kind === 'week') pick(weekOf(focus))
+    else if (kind === 'last7') pick(lastDays(todayISO()))
+    else if (kind === 'all') pick({ kind: 'all', from: '', to: '' })
+    else setCustomHint(true)
+  }
+  const step = (delta: 1 | -1) => set(shiftPeriod(value, delta))
+  const unit = value.kind === 'month' ? 'Mese' : value.kind === 'week' ? 'Settimana' : 'Periodo'
+  const sub = value.kind === 'last7' || value.kind === 'all' ? rangeLabel(range.from, range.to)
+    : value.kind === 'month' ? '' : `${periodDays(value)} ${periodDays(value) === 1 ? 'giorno' : 'giorni'}`
+  return <div className={cn('pp', compact && 'compact')} ref={box}>
+    <div className="pp-bar">
+      <button type="button" className="pp-step prev" title={`${unit} precedente`} disabled={value.kind === 'all'} onClick={() => step(-1)}><Icon name="chevron" size={15}/></button>
+      <button type="button" className={cn('pp-trigger', open && 'open')} aria-haspopup="dialog" aria-expanded={open} onClick={() => setOpen(o => !o)} title={value.kind === 'all' ? undefined : formatRange({ ...value, ...range })}>
+        <Icon name="calendar" size={15}/>
+        <span><strong>{period.label}</strong>{sub && <small>{sub}</small>}</span>
+        <i className="pp-caret"><Icon name="chevron" size={13}/></i>
+      </button>
+      <button type="button" className="pp-step" title={`${unit} successivo`} disabled={value.kind === 'all'} onClick={() => step(1)}><Icon name="chevron" size={15}/></button>
     </div>
-    {mode === 'month' ? <div className="month-picker">
-      <button title="Mese precedente" onClick={() => shiftMonth(-1)}><Icon name="chevron" size={16}/></button>
-      <strong>{monthName(ym.year, ym.month)}</strong>
-      <button title="Mese successivo" onClick={() => shiftMonth(1)}><Icon name="chevron" size={16}/></button>
-    </div> : <div className="range-picker">
-      <label>Dal <input type="date" value={custom.from} onChange={e => setCustom(c => ({ ...c, from: e.target.value }))}/></label>
-      <label>Al <input type="date" value={custom.to} onChange={e => setCustom(c => ({ ...c, to: e.target.value }))}/></label>
+    {open && <div className="pp-pop" role="dialog" aria-label="Scegli il periodo">
+      <div className="pp-presets">
+        <p>Periodo</p>
+        {PERIOD_PRESETS.filter(x => allowAll || x.kind !== 'all').map(x => <button type="button" key={x.kind}
+          className={cn(value.kind === x.kind && 'active', x.kind === 'custom' && customHint && 'hint')} onClick={() => preset(x.kind)}>{x.label}</button>)}
+        {statements.length > 0 && <>
+          <p>Estratti importati</p>
+          {[...statements].sort((a, b) => b.from.localeCompare(a.from)).slice(0, 4).map(s => {
+            const to = s.to || s.from
+            const active = value.kind !== 'all' && range.from === s.from && range.to === to
+            return <button type="button" key={s.id} className={cn('pp-statement', active && 'active')} title={s.name} onClick={() => pick(rangeOf(s.from, to))}>{rangeLabel(s.from, to)}</button>
+          })}
+        </>}
+      </div>
+      <RangeCalendar from={value.kind === 'all' ? '' : range.from} to={value.kind === 'all' ? '' : range.to} start={range.to || latest}
+        marked={period.days} prompt={customHint} onPick={(from, to) => pick(rangeOf(from, to))}/>
     </div>}
-  </>
+  </div>
+}
+
+const WEEKDAYS = ['L', 'M', 'M', 'G', 'V', 'S', 'D']
+
+/** Month grid (Monday first): click the first and the last day; hover previews the range. */
+function RangeCalendar({ from, to, start, marked, prompt, onPick }: {
+  from: string; to: string; start: string; marked: Set<string>; prompt: boolean; onPick: (from: string, to: string) => void
+}) {
+  const [view, setView] = useState(() => `${start.slice(0, 7)}-01`)
+  const [anchor, setAnchor] = useState<string | null>(null)
+  const [hover, setHover] = useState<string | null>(null)
+  const today = todayISO()
+  const [lo, hi] = anchor ? [anchor, hover || anchor].sort() : [from, to]
+  const moveMonth = (delta: number) => setView(v => {
+    const n = Number(v.slice(0, 4)) * 12 + Number(v.slice(5, 7)) - 1 + delta
+    return `${Math.floor(n / 12)}-${String((n % 12) + 1).padStart(2, '0')}-01`
+  })
+  const click = (day: string) => {
+    if (!anchor) { setAnchor(day); setHover(day); return }
+    setAnchor(null)
+    onPick(anchor, day)
+  }
+  return <div className="pp-cal" onMouseLeave={() => setHover(null)}>
+    <div className="pp-cal-head">
+      <button type="button" className="prev" title="Mese precedente" onClick={() => moveMonth(-1)}><Icon name="chevron" size={15}/></button>
+      <strong>{monthTitle(view)}</strong>
+      <button type="button" title="Mese successivo" onClick={() => moveMonth(1)}><Icon name="chevron" size={15}/></button>
+    </div>
+    <div className="pp-grid" role="grid">
+      {WEEKDAYS.map((d, i) => <span key={i} className="pp-wd">{d}</span>)}
+      {calendarDays(view).map(day => {
+        const inRange = Boolean(lo && hi && day >= lo && day <= hi)
+        return <button type="button" key={day} role="gridcell"
+          className={cn('pp-day', day.slice(0, 7) !== view.slice(0, 7) && 'other', inRange && 'in', day === lo && 'start', day === hi && 'end',
+            day === today && 'today', marked.has(day) && 'has')}
+          aria-selected={inRange} aria-label={formatISO(day)}
+          onClick={() => click(day)} onMouseEnter={() => anchor && setHover(day)}>{Number(day.slice(8))}</button>
+      })}
+    </div>
+    <p className={cn('pp-cal-hint', (anchor || prompt) && 'active')}>
+      {anchor ? `Dal ${formatISO(anchor)}: ora scegli l’ultimo giorno` : prompt ? 'Clicca il primo giorno, poi l’ultimo' : 'Clicca due giorni per un periodo personalizzato'}
+    </p>
+    <p className="pp-legend"><i/> giorni con movimenti</p>
+  </div>
 }
 
 function useSectorBalances(data: DataState, lookup: Lookup, period: Period) {
@@ -1687,9 +1962,9 @@ function categoryLabel(data: Pick<DataState, 'categories' | 'groups'>, id: strin
   return group ? `${group.name} · ${category.name}` : category.name
 }
 
-function SuppliersPage({ data, onAdd, onEdit, onDelete, onFeeCategory, onFeeChurch }: {
+function SuppliersPage({ data, onAdd, onEdit, onDelete, onFeeCategory, onFeeChurch, onAttach }: {
   data: DataState; onAdd: () => void; onEdit: (s: Supplier) => void; onDelete: (s: Supplier) => void
-  onFeeCategory: (id: string) => void; onFeeChurch: (id: string) => void
+  onFeeCategory: (id: string) => void; onFeeChurch: (id: string) => void; onAttach: (s: Supplier) => void
 }) {
   const [query, setQuery] = useState('')
   const q = normalizeWords(query)
@@ -1736,7 +2011,7 @@ function SuppliersPage({ data, onAdd, onEdit, onDelete, onFeeCategory, onFeeChur
               <span>{s.match?.trim() ? `Solo per: ${s.match} · ` : ''}{church || 'Chiesa da scegliere'} · {voce || 'Nessuna voce'}</span>
             </div>
             <span className={cn('sector-badge', !n && 'muted')}>{n} {n === 1 ? 'movimento' : 'movimenti'}</span>
-            <div className="row-actions"><button title="Modifica" onClick={() => onEdit(s)}><Icon name="edit" size={17}/></button><button title="Elimina" className="danger" onClick={() => onDelete(s)}><Icon name="trash" size={17}/></button></div>
+            <div className="row-actions"><AttachButton count={attachmentsOf(data.attachments, 'supplier', s.id).length} onClick={() => onAttach(s)}/><button title="Modifica" onClick={() => onEdit(s)}><Icon name="edit" size={17}/></button><button title="Elimina" className="danger" onClick={() => onDelete(s)}><Icon name="trash" size={17}/></button></div>
           </div>
         })}
         {!items.length && <div className="empty-state"><Icon name="search" size={28}/><strong>Nessun fornitore trovato</strong><span>Prova a modificare la ricerca.</span></div>}
@@ -1746,8 +2021,9 @@ function SuppliersPage({ data, onAdd, onEdit, onDelete, onFeeCategory, onFeeChur
 }
 
 /** ESA meter codes → church. Bills are split by these when their payment is matched. */
-function UtilitiesPage({ data, onAdd, onEdit, onDelete, onImport }: {
+function UtilitiesPage({ data, onAdd, onEdit, onDelete, onImport, onAttach }: {
   data: DataState; onAdd: (code?: string) => void; onEdit: (u: Utility) => void; onDelete: (u: Utility) => void; onImport: () => void
+  onAttach: (u: Utility) => void
 }) {
   const [query, setQuery] = useState('')
   const q = normalizeWords(query)
@@ -1782,7 +2058,7 @@ function UtilitiesPage({ data, onAdd, onEdit, onDelete, onImport }: {
             <div className="entity-icon"><Icon name="bolt"/></div>
             <div className="entity-name"><strong>{u.code}{u.name && ` · ${u.name}`}</strong><span>{churchName(u.churchId) || 'Chiesa da scegliere'}</span></div>
             <span className={cn('sector-badge', !n && 'muted')}>{n} {n === 1 ? 'fattura' : 'fatture'}</span>
-            <div className="row-actions"><button title="Modifica" onClick={() => onEdit(u)}><Icon name="edit" size={17}/></button><button title="Elimina" className="danger" onClick={() => onDelete(u)}><Icon name="trash" size={17}/></button></div>
+            <div className="row-actions"><AttachButton count={attachmentsOf(data.attachments, 'utility', u.id).length} onClick={() => onAttach(u)}/><button title="Modifica" onClick={() => onEdit(u)}><Icon name="edit" size={17}/></button><button title="Elimina" className="danger" onClick={() => onDelete(u)}><Icon name="trash" size={17}/></button></div>
           </div>
         })}
         {!items.length && <div className="empty-state"><Icon name="bolt" size={28}/><strong>Nessuna utenza</strong><span>Importa il file “Codici utenze” con il pulsante in alto.</span></div>}
@@ -2050,9 +2326,12 @@ function readPosWorkbook(workbook: XLSX.WorkBook): PosTransaction[] | null {
   return out
 }
 
-function ImportModal({ onClose, onImport, onImportPos, onImportBills, onImportUtilities }: {
+function ImportModal({ onClose, onImport, onImportPos, onImportBills, onImportUtilities, onArchive, archiving }: {
   onClose: () => void; onImport: (m: Movement[], r: ImportRecord) => void; onImportPos: (tx: PosTransaction[]) => void
   onImportBills: (bills: PosTransaction[], fileName: string) => void; onImportUtilities: (rows: UtilityRow[]) => void
+  /** Called once the file was read correctly, to keep a copy of it on Drive. */
+  onArchive: (file: File, importId: string, date?: string) => void
+  archiving: boolean
 }) {
   const input = useRef<HTMLInputElement>(null)
   const [file, setFile] = useState<File | null>(null)
@@ -2075,19 +2354,21 @@ function ImportModal({ onClose, onImport, onImportPos, onImportBills, onImportUt
         if (isBillsCsv(text)) {
           const bills = parseBillsCsv(text, file.name)
           if (!bills.length) throw new Error('Nessuna fattura valida nel file.')
+          onArchive(file, uid(), bills[0]?.payDate)
           onImportBills(bills, file.name)
           return
         }
         if (isUtilitiesCsv(text)) {
           const rows = parseUtilitiesCsv(text)
           if (!rows.length) throw new Error('Nessun codice utenza nel file.')
+          onArchive(file, uid())
           onImportUtilities(rows)
           return
         }
       }
       const workbook = XLSX.read(await file.arrayBuffer(), { type: 'array', cellDates: false })
       const pos = readPosWorkbook(workbook)
-      if (pos) { onImportPos(pos); return }
+      if (pos) { onArchive(file, uid(), pos[0]?.date); onImportPos(pos); return }
       const sheet = workbook.Sheets[workbook.SheetNames[0]]
       const rows = XLSX.utils.sheet_to_json<unknown[]>(sheet, { header: 1, defval: '', raw: false })
       const headerIndex = rows.findIndex(row => row.some(cell => String(cell).trim() === 'Data Contabile'))
@@ -2112,7 +2393,9 @@ function ImportModal({ onClose, onImport, onImportPos, onImportBills, onImportUt
       })
       if (!movements.length) throw new Error('Nessun movimento valido trovato nel file.')
       const month = getMonthLabel(movements[0].date)
-      onImport(movements, { id: importId, name: file.name, month, count: movements.length, createdAt: 'Adesso' })
+      const header = readStatementHeader(rows, headerIndex)
+      onArchive(file, importId, movements[0].date)
+      onImport(movements, { id: importId, name: file.name, month, count: movements.length, createdAt: 'Adesso', ...header })
     } catch (e) { setError(e instanceof Error ? e.message : 'Impossibile leggere il file.'); setLoading(false) }
   }
   const drop = (e: DragEvent) => { e.preventDefault(); setDragging(false); choose(e.dataTransfer.files) }
@@ -2126,6 +2409,7 @@ function ImportModal({ onClose, onImport, onImportPos, onImportBills, onImportUt
             : <><div className="upload-icon"><Icon name="upload" size={25}/></div><strong>Trascina qui il tuo estratto</strong><span>oppure clicca per selezionare un file</span><small>Formati supportati: XLSX, XLS e CSV</small></>}
         </div>
         <div className="info-box"><Icon name="check" size={17}/><div><strong>Formato riconosciuto automaticamente</strong><span>Estratto conto: colonne Data Contabile, Dare, Avere e descrizioni. File POS: foglio “Transazioni”, usato per ripartire gli accrediti SumUp per chiesa. Fatture ESA luce/gas (CSV “Numero Fattura;Codice Utenza;…”) e tabella “Codici utenze”.</span></div></div>
+        <div className="info-box"><Icon name="cloud" size={17}/><div><strong>{archiving ? 'Copia su Google Drive' : 'Google Drive non collegato'}</strong><span>{archiving ? 'Il file originale viene salvato anche su Drive, nella cartella Importati del mese.' : 'Collega Drive (icona della nuvola) per conservare anche i file importati.'}</span></div></div>
         {error && <div className="error-box">{error}</div>}
       </div>
       <div className="modal-footer"><button className="secondary" onClick={onClose}>Annulla</button><button className="primary" disabled={!file || loading} onClick={parse}>{loading ? 'Lettura in corso…' : 'Importa movimenti'}<Icon name="chevron" size={16}/></button></div>
