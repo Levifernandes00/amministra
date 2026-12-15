@@ -600,12 +600,12 @@ function App() {
   const period = usePeriod(data.movements, true)
   const { from: periodFrom, to: periodTo } = period.range
   const periodAll = period.value.kind === 'all'
-  // Newest day first, like the bank's export, whatever order the statements were imported in.
+  // Oldest day first (ascending), whatever order the statements were imported in.
   // The sort is stable: movements of the same day keep the order of their file.
   const periodMovements = useMemo(() => (periodAll ? data.movements : data.movements.filter(m => {
     const day = bankDateISO(m.date)
     return day >= periodFrom && day <= periodTo
-  })).map(m => ({ m, day: bankDateISO(m.date) })).sort((a, b) => b.day.localeCompare(a.day)).map(x => x.m),
+  })).map(m => ({ m, day: bankDateISO(m.date) })).sort((a, b) => a.day.localeCompare(b.day)).map(x => x.m),
   [data.movements, periodAll, periodFrom, periodTo])
   // Account balance at the start and end of the period, from the imported statements' "Saldo iniziale".
   const statements = useMemo(() => data.imports.filter(i => i.id !== 'demo' && isAnchor(i)) as BalanceAnchor[], [data.imports])
