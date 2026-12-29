@@ -772,6 +772,11 @@ function App() {
     const parts = [isSplit(m) ? '' : churchOf(m.churchId), m.categoryId ? categoryLabel(data, m.categoryId) : ''].filter(Boolean)
     return parts.length ? parts : [m.description]
   }
+  const openMovementFiles = (m: Movement) => setAttachContext({
+    target: 'movement', targetId: m.id, title: 'Allegati del movimento',
+    subtitle: `${m.date} · ${m.description} · ${m.direction === 'in' ? '+' : '−'} ${euro.format(m.amount)}`,
+    label: movementFileLabel(m), folderKey: bankDateISO(m.date) || m.date,
+  })
   const attachmentCount = (movementId: string) => attachmentCounts.get(`movement:${movementId}`) || 0
   const incoming = periodMovements.filter(m => m.direction === 'in').reduce((s, m) => s + m.amount, 0)
   const outgoing = periodMovements.filter(m => m.direction === 'out').reduce((s, m) => s + m.amount, 0)
@@ -891,7 +896,7 @@ function App() {
       </header>
 
       {!page ? <NoAccess email={drive.email} onConnect={() => setDriveOpen(true)}/>
-      : page === 'siga' ? <SigaPage movements={periodMovements} data={data} lookup={lookup} onStatus={setSigaStatus}/>
+      : page === 'siga' ? <SigaPage movements={periodMovements} data={data} lookup={lookup} onStatus={setSigaStatus} attachmentCount={attachmentCount} onAttach={openMovementFiles}/>
       : page === 'access' ? <AccessPage people={data.people || []} email={drive.email} userName={drive.user} connected={drive.connected}
         onChange={(people, message) => { setData(d => ({ ...d, people })); notify(message) }} onConnect={() => setDriveOpen(true)}/>
       : page === 'movements' ? <>
@@ -981,11 +986,7 @@ function App() {
                   <div className={cn('detail-panel', m.direction === 'in' ? 'in' : 'out')}>
                     <strong>{highlightCards(m.description)}</strong>
                     {m.detail ? <p>{highlightCards(m.detail)}</p> : <p className="muted">Nessun dettaglio nell'estratto.</p>}
-                    <button type="button" className="secondary attach-button" onClick={() => setAttachContext({
-                      target: 'movement', targetId: m.id, title: 'Allegati del movimento',
-                      subtitle: `${m.date} · ${m.description} · ${m.direction === 'in' ? '+' : '−'} ${euro.format(m.amount)}`,
-                      label: movementFileLabel(m), folderKey: bankDateISO(m.date) || m.date,
-                    })}><Icon name="clip" size={15}/>{attachmentCount(m.id) ? `Allegati (${attachmentCount(m.id)})` : 'Allega file'}</button>
+                    <button type="button" className="secondary attach-button" onClick={() => openMovementFiles(m)}><Icon name="clip" size={15}/>{attachmentCount(m.id) ? `Allegati (${attachmentCount(m.id)})` : 'Allega file'}</button>
                     <dl>
                       <div><dt>Data contabile</dt><dd>{m.date}</dd></div>
                       <div><dt>Data valuta</dt><dd>{m.valueDate || '—'}</dd></div>
@@ -1181,8 +1182,9 @@ function NoAccess({ email, onConnect }: { email: string; onConnect: () => void }
   </div></section>
 }
 
-function SigaPage({ movements, data, lookup, onStatus }: {
+function SigaPage({ movements, data, lookup, onStatus, attachmentCount, onAttach }: {
   movements: Movement[]; data: DataState; lookup: Lookup; onStatus: (ids: string[], status: SigaStatus) => void
+  attachmentCount: (movementId: string) => number; onAttach: (m: Movement) => void
 }) {
   const [search, setSearch] = useState('')
   const [status, setStatus] = useState<SigaStatus | 'all'>('all')
@@ -1190,6 +1192,7 @@ function SigaPage({ movements, data, lookup, onStatus }: {
   const [direction, setDirection] = useState('all')
   const [voce, setVoce] = useState('all')
   const [selected, setSelected] = useState<Set<string>>(() => new Set())
+  const [expanded, setExpanded] = useState<Set<string>>(() => new Set())
   const rows = useMemo(() => movements.map(m => {
     // A split row stays one row: it lists all of its churches.
     const ids = isSplit(m) ? [...new Set(posSplit(m, lookup.txById, data.churches).parts.map(p => p.churchId))] : [m.churchId]
@@ -1206,11 +1209,11 @@ function SigaPage({ movements, data, lookup, onStatus }: {
   const allChosen = visible.length > 0 && chosen.length === visible.length
   const totals = sigaTotals(movements)
   const tones: Record<SigaStatus, string> = { todo: 'red', pending: 'amber', done: 'green' }
-  const toggle = (id: string) => setSelected(prev => {
+  const flip = (id: string) => (prev: Set<string>) => {
     const next = new Set(prev)
     if (next.has(id)) next.delete(id); else next.add(id)
     return next
-  })
+  }
   return <>
     <section className="page-heading">
       <div><p className="eyebrow">CONSOLIDAMENTO</p><h1>Registrazione SIGA</h1><p>Segna quali movimenti sono già stati registrati sul SIGA.</p></div>
@@ -1246,23 +1249,59 @@ function SigaPage({ movements, data, lookup, onStatus }: {
             <th className="siga-check"><input type="checkbox" aria-label="Seleziona tutti i movimenti visualizzati" checked={allChosen} onChange={() => setSelected(allChosen ? new Set() : new Set(visible.map(r => r.m.id)))}/></th>
             <th>Data</th><th>Descrizione</th><th className="siga-amount">Importo</th><th>Chiesa</th><th>Voce contabile</th><th>Stato SIGA</th>
           </tr></thead>
-          <tbody>{visible.map(({ m, churches }) => <tr key={m.id} className={cn(selected.has(m.id) && 'selected', sigaStatusOf(m) !== 'todo' && voceTone(data, m))}>
-            <td className="siga-check"><input type="checkbox" aria-label={`Seleziona ${m.date} ${m.description}`} checked={selected.has(m.id)} onChange={() => toggle(m.id)}/></td>
+          <tbody>{visible.map(({ m, churches }) => {
+            const open = expanded.has(m.id)
+            const files = attachmentCount(m.id)
+            return <Fragment key={m.id}><tr className={cn(open && 'is-open', selected.has(m.id) && 'selected', sigaStatusOf(m) !== 'todo' && voceTone(data, m))}>
+            <td className="siga-check"><input type="checkbox" aria-label={`Seleziona ${m.date} ${m.description}`} checked={selected.has(m.id)} onChange={() => setSelected(flip(m.id))}/></td>
             <td className="date-cell">{m.date}</td>
-            <td><div className="description-text siga-description" title={[m.description, m.detail].filter(Boolean).join('\n')}><strong>{m.description}</strong><span>{m.detail}</span></div></td>
+            <td><button type="button" className="description" aria-expanded={open} onClick={() => setExpanded(flip(m.id))} title={[m.description, m.detail].filter(Boolean).join('\n')}>
+              <span className="description-text"><strong>{m.description}{files > 0 && <span className="clip-badge" title="Allegati su Google Drive"><Icon name="clip" size={12}/>{files}</span>}</strong><span>{m.detail}</span></span>
+              <span className="description-chevron"><Icon name="chevron" size={14}/></span>
+            </button></td>
             <td className={cn('amount', m.direction === 'in' ? 'positive' : 'negative')}>{m.direction === 'in' ? '+' : '−'} {euro.format(m.amount)}</td>
             <td className="siga-text" title={churches.join('\n')}>{churches.length > 1 ? `${churches.length} chiese` : churches[0] || <span className="siga-missing">Da assegnare</span>}</td>
             <td className="siga-text">{categoryLabel(data, m.categoryId) || <span className="siga-missing">Da assegnare</span>}</td>
             <td><select aria-label={`Stato SIGA: ${m.date} ${m.description}`} className={cn('row-select siga-select', sigaStatusOf(m))} value={sigaStatusOf(m)} onChange={e => onStatus([m.id], e.target.value as SigaStatus)}>
               {SIGA_STATUSES.map(s => <option key={s} value={s}>{sigaLabel[s]}</option>)}
             </select></td>
-          </tr>)}</tbody>
+          </tr>
+          {open && <tr className="detail-row"><td colSpan={7}><SigaDetail m={m} data={data} lookup={lookup} files={files} onAttach={() => onAttach(m)}/></td></tr>}
+          </Fragment>})}</tbody>
         </table>
         {!visible.length && <div className="empty-state"><Icon name="search" size={28}/><strong>Nessun movimento trovato</strong><span>Prova a cambiare il periodo o i filtri.</span></div>}
       </div>
       <div className="table-footer"><span>{visible.length} movimenti visualizzati</span><span>Le modifiche vengono salvate automaticamente</span></div>
     </section>
   </>
+}
+
+/** Everything needed to enter the movement in SIGA. Church and voce are changed in Movimenti. */
+function SigaDetail({ m, data, lookup, files, onAttach }: { m: Movement; data: DataState; lookup: Lookup; files: number; onAttach: () => void }) {
+  const churchName = (id: string) => data.churches.find(c => c.id === id)?.name || ''
+  const split = isSplit(m) ? posSplit(m, lookup.txById, data.churches) : null
+  const source = data.imports.find(i => i.id === m.importId)
+  return <div className={cn('detail-panel', m.direction)}>
+    <strong>{highlightCards(m.description)}</strong>
+    {m.detail ? <p>{highlightCards(m.detail)}</p> : <p className="muted">Nessun dettaglio nell'estratto.</p>}
+    <button type="button" className="secondary attach-button" onClick={onAttach}><Icon name="clip" size={15}/>{files ? `Allegati (${files})` : 'Allega file'}</button>
+    <dl>
+      <div><dt>Data contabile</dt><dd>{m.date}</dd></div>
+      <div><dt>Data valuta</dt><dd>{m.valueDate || '—'}</dd></div>
+      <div><dt>Importo</dt><dd className={m.direction === 'in' ? 'positive' : 'negative'}>{m.direction === 'in' ? '+' : '−'} {euro.format(m.amount)}</dd></div>
+      {!split && <div><dt>Chiesa</dt><dd>{churchName(m.churchId) || 'Da assegnare'}</dd></div>}
+      <div><dt>Voce contabile</dt><dd>{categoryLabel(data, m.categoryId) || 'Da assegnare'}</dd></div>
+      {source && <div><dt>File importato</dt><dd>{source.name}</dd></div>}
+    </dl>
+    {split && <div className="pos-split">
+      <div className="pos-split-head"><strong>Divisione per chiesa</strong></div>
+      <table className="pos-table"><tbody>{split.parts.map(part => <tr key={part.key}>
+        <td>{churchName(part.churchId) || `Da assegnare: ${part.label}`}{part.adjustment && <small>{part.label}</small>}</td>
+        <td className="pos-amount">{euro.format(part.amount)}</td>
+      </tr>)}</tbody></table>
+      {split.difference !== 0 && <p className="pos-note warn">Differenza con l'importo del movimento: {euro.format(split.difference)}</p>}
+    </div>}
+  </div>
 }
 
 function AccessPage({ people, email, userName, connected, onChange, onConnect }: {

@@ -595,3 +595,6 @@ tbody tr.voce-row > td:first-child { box-shadow: inset 4px 0 var(--bar); }
 .toolbar .search { flex: 1 1 200px; max-width: 330px; }
 .toolbar .filters select { max-width: 165px; text-overflow: ellipsis; }
 @media (max-width: 700px) { .toolbar { flex-wrap: nowrap; }.toolbar .search { flex: none; max-width: none; }.toolbar .filters select { max-width: none; } }
+
+.siga-table .description { width: calc(100% + 16px); }
+.siga-table .pos-table td:first-child { color: #2c3c36; font-size: 12px; }
