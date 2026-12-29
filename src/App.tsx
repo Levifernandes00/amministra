@@ -944,7 +944,7 @@ function App() {
                 const open = expanded.has(m.id)
                 const cards = [...new Set(extractCards(m))]
                 const source = data.imports.find(i => i.id === m.importId)
-                return <Fragment key={m.id}><tr className={cn(open && 'is-open')}>
+                return <Fragment key={m.id}><tr className={cn(open && 'is-open', categoryIsEligible && voceTone(data, m))}>
                   <td className="date-cell">{m.date}</td>
                   <td><button type="button" className="description" aria-expanded={open} onClick={() => toggleExpanded(m.id)}
                     title={[m.description, m.detail].filter(Boolean).join('\n')}>
@@ -1240,7 +1240,7 @@ function SigaPage({ movements, data, lookup, onStatus }: {
             <th className="siga-check"><input type="checkbox" aria-label="Seleziona tutti i movimenti visualizzati" checked={allChosen} onChange={() => setSelected(allChosen ? new Set() : new Set(visible.map(r => r.m.id)))}/></th>
             <th>Data</th><th>Descrizione</th><th className="siga-amount">Importo</th><th>Chiesa</th><th>Voce contabile</th><th>Stato SIGA</th>
           </tr></thead>
-          <tbody>{visible.map(({ m, churches }) => <tr key={m.id} className={cn(selected.has(m.id) && 'selected')}>
+          <tbody>{visible.map(({ m, churches }) => <tr key={m.id} className={cn(selected.has(m.id) && 'selected', voceTone(data, m))}>
             <td className="siga-check"><input type="checkbox" aria-label={`Seleziona ${m.date} ${m.description}`} checked={selected.has(m.id)} onChange={() => toggle(m.id)}/></td>
             <td className="date-cell">{m.date}</td>
             <td><div className="description-text siga-description" title={[m.description, m.detail].filter(Boolean).join('\n')}><strong>{m.description}</strong><span>{m.detail}</span></div></td>
@@ -2155,6 +2155,14 @@ function categoryLabel(data: Pick<DataState, 'categories' | 'groups'>, id: strin
   if (!category) return ''
   const group = data.groups.find(g => g.id === category.groupId)
   return group ? `${group.name} · ${category.name}` : category.name
+}
+
+/** Row colour from the voce: green income, red expenses, violet transfers (groups valid both ways). No voce = no colour. */
+function voceTone(data: Pick<DataState, 'categories' | 'groups'>, m: Movement) {
+  const category = data.categories.find(c => c.id === m.categoryId)
+  if (!category) return ''
+  const kind = data.groups.find(g => g.id === category.groupId)?.kind || m.direction
+  return `voce-row voce-${kind}`
 }
 
 function SuppliersPage({ data, onAdd, onEdit, onDelete, onFeeCategory, onFeeChurch, onAttach }: {

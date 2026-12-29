@@ -574,3 +574,15 @@ th.siga-amount { text-align: right; }
 }
 @media (max-width: 1180px) and (max-height: 700px) { .nav-item { height: 34px; margin: 1px 0; } }
 @media (max-height: 600px) { .sidebar-bottom p { display: none; } }
+
+/* Rows coloured by voce: green = entrate, red = uscite, violet = giroconti */
+.voce-in { --row: #e9f6ec; --row-strong: #dbefe0; --bar: #4f9c69; }
+.voce-out { --row: #fcedeb; --row-strong: #f8dfdb; --bar: #d06e62; }
+.voce-both { --row: #f2ecfb; --row-strong: #e6dcf6; --bar: #8a63c7; }
+tbody tr.voce-row > td { background: var(--row); border-bottom-color: #fff; }
+tbody tr.voce-row:hover > td, tbody tr.voce-row.is-open > td, .siga-table tr.voce-row.selected > td { background: var(--row-strong); }
+tbody tr.voce-row > td:first-child { box-shadow: inset 4px 0 var(--bar); }
+.voce-row .description:hover { background: rgba(255,255,255,.55); }
+.voce-row .date-cell, .voce-row .description-text span { color: #52615c; }
+.voce-row .amount.positive { color: #226b43; }.voce-row .amount.negative { color: #9c3f39; }
+.voce-row .status-pill { background: #fff; }
