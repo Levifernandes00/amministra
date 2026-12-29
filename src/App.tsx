@@ -515,6 +515,7 @@ function App() {
   const [search, setSearch] = useState('')
   const [status, setStatus] = useState('all')
   const [direction, setDirection] = useState('all')
+  const [voce, setVoce] = useState('all')
   const [restrictCategories, setRestrictCategories] = useState(() => localStorage.getItem('amministra-restrict-categories') !== 'false')
   const [importOpen, setImportOpen] = useState(false)
   const [editing, setEditing] = useState<{ type: 'churches' | 'categories' | 'sectors'; entity?: Entity; groupId?: string } | null>(null)
@@ -659,7 +660,8 @@ function App() {
     return text.includes(search.toLowerCase())
       && (direction === 'all' || m.direction === direction)
       && (status === 'all' || (status === 'done' ? categorized : !categorized))
-  }), [periodMovements, lookup, direction, restrictCategories, search, status])
+      && (voce === 'all' || m.categoryId === voce)
+  }), [periodMovements, lookup, direction, restrictCategories, search, status, voce])
 
   const done = periodMovements.filter(m => isMovementComplete(m, lookup, restrictCategories)).length
 
@@ -920,6 +922,7 @@ function App() {
                 }}/>
                 <span>Voci suggerite</span>
               </label>
+              <VoceFilter data={data} value={voce} onChange={setVoce}/>
               <select value={direction} onChange={e => setDirection(e.target.value)}><option value="all">Tutti i tipi</option><option value="in">Entrate</option><option value="out">Uscite</option></select>
               <select value={status} onChange={e => setStatus(e.target.value)}><option value="all">Tutti gli stati</option><option value="todo">Da categorizzare</option><option value="done">Completati</option></select>
             </div>
@@ -1185,6 +1188,7 @@ function SigaPage({ movements, data, lookup, onStatus }: {
   const [status, setStatus] = useState<SigaStatus | 'all'>('all')
   const [church, setChurch] = useState('all')
   const [direction, setDirection] = useState('all')
+  const [voce, setVoce] = useState('all')
   const [selected, setSelected] = useState<Set<string>>(() => new Set())
   const rows = useMemo(() => movements.map(m => {
     // A split row stays one row: it lists all of its churches.
@@ -1195,6 +1199,7 @@ function SigaPage({ movements, data, lookup, onStatus }: {
   const visible = rows.filter(({ m, churchIds }) => (!q || `${m.description} ${m.detail}`.toLowerCase().includes(q))
     && (status === 'all' || sigaStatusOf(m) === status)
     && (church === 'all' || churchIds.includes(church))
+    && (voce === 'all' || m.categoryId === voce)
     && (direction === 'all' || m.direction === direction))
   // Only rows on screen can be changed together, so a filter never leaves hidden rows selected.
   const chosen = visible.filter(r => selected.has(r.m.id)).map(r => r.m.id)
@@ -1224,6 +1229,7 @@ function SigaPage({ movements, data, lookup, onStatus }: {
         <div className="filters">
           <select aria-label="Stato SIGA" value={status} onChange={e => setStatus(e.target.value as SigaStatus | 'all')}><option value="all">Tutti gli stati</option>{SIGA_STATUSES.map(s => <option key={s} value={s}>{sigaLabel[s]}</option>)}</select>
           <select aria-label="Chiesa" value={church} onChange={e => setChurch(e.target.value)}><option value="all">Tutte le chiese</option><option value="">Senza chiesa</option>{data.churches.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}</select>
+          <VoceFilter data={data} value={voce} onChange={setVoce}/>
           <select aria-label="Tipo" value={direction} onChange={e => setDirection(e.target.value)}><option value="all">Tutti i tipi</option><option value="in">Entrate</option><option value="out">Uscite</option></select>
         </div>
       </div>
@@ -2155,6 +2161,22 @@ function categoryLabel(data: Pick<DataState, 'categories' | 'groups'>, id: strin
   if (!category) return ''
   const group = data.groups.find(g => g.id === category.groupId)
   return group ? `${group.name} · ${category.name}` : category.name
+}
+
+/** Filter by voce contabile, grouped like the choice in each row. */
+function VoceFilter({ data, value, onChange }: { data: Pick<DataState, 'categories' | 'groups'>; value: string; onChange: (id: string) => void }) {
+  const ungrouped = data.categories.filter(c => !data.groups.some(g => g.id === c.groupId))
+  // A voce deleted while it was the filter goes back to "all" instead of leaving an empty list.
+  const missing = value !== 'all' && value !== '' && !data.categories.some(c => c.id === value)
+  useEffect(() => { if (missing) onChange('all') }, [missing, onChange])
+  return <select aria-label="Voce contabile" value={value} onChange={e => onChange(e.target.value)}>
+    <option value="all">Tutte le voci</option><option value="">Senza voce</option>
+    {data.groups.map(g => {
+      const items = data.categories.filter(c => c.groupId === g.id)
+      return items.length > 0 && <optgroup key={g.id} label={g.name}>{items.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}</optgroup>
+    })}
+    {ungrouped.length > 0 && <optgroup label="Senza gruppo">{ungrouped.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}</optgroup>}
+  </select>
 }
 
 /**

@@ -589,3 +589,9 @@ tbody tr.voce-row > td:first-child { box-shadow: inset 4px 0 var(--bar); }
 .voce-row .date-cell, .voce-row .description-text span { color: #52615c; }
 .voce-row .amount.positive { color: #226b43; }.voce-row .amount.negative { color: #9c3f39; }
 .voce-row .status-pill { background: #fff; }
+
+/* Several filters in one toolbar: long names (churches, voci) must not push the others out */
+.toolbar { flex-wrap: wrap; }
+.toolbar .search { flex: 1 1 200px; max-width: 330px; }
+.toolbar .filters select { max-width: 165px; text-overflow: ellipsis; }
+@media (max-width: 700px) { .toolbar { flex-wrap: nowrap; }.toolbar .search { flex: none; max-width: none; }.toolbar .filters select { max-width: none; } }
