@@ -1182,6 +1182,14 @@ function NoAccess({ email, onConnect }: { email: string; onConnect: () => void }
   </div></section>
 }
 
+/** "01.10.2026" → "Giovedì 1 ottobre 2026"; a date that cannot be read is shown as it is. */
+function dayTitle(date: string) {
+  const iso = bankDateISO(date)
+  if (!iso) return date || 'Senza data'
+  const text = new Date(`${iso}T12:00:00`).toLocaleDateString('it-IT', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })
+  return text[0].toUpperCase() + text.slice(1)
+}
+
 function SigaPage({ movements, data, lookup, onStatus, attachmentCount, onAttach }: {
   movements: Movement[]; data: DataState; lookup: Lookup; onStatus: (ids: string[], status: SigaStatus) => void
   attachmentCount: (movementId: string) => number; onAttach: (m: Movement) => void
@@ -1193,6 +1201,8 @@ function SigaPage({ movements, data, lookup, onStatus, attachmentCount, onAttach
   const [voce, setVoce] = useState('all')
   const [selected, setSelected] = useState<Set<string>>(() => new Set())
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set())
+  const [byDay, setByDay] = useState(() => localStorage.getItem('amministra-siga-by-day') === 'true')
+  const [closedDays, setClosedDays] = useState<Set<string>>(() => new Set())
   const rows = useMemo(() => movements.map(m => {
     // A split row stays one row: it lists all of its churches.
     const ids = isSplit(m) ? [...new Set(posSplit(m, lookup.txById, data.churches).parts.map(p => p.churchId))] : [m.churchId]
@@ -1213,6 +1223,28 @@ function SigaPage({ movements, data, lookup, onStatus, attachmentCount, onAttach
     if (next.has(id)) next.delete(id); else next.add(id)
     return next
   }
+  // The rows arrive in date order, so the days do too.
+  const days = [...visible.reduce((map, row) => map.set(row.m.date, [...(map.get(row.m.date) || []), row]), new Map<string, typeof visible>())]
+  const renderRow = ({ m, churches }: (typeof visible)[number]) => {
+            const open = expanded.has(m.id)
+            const files = attachmentCount(m.id)
+            return <Fragment key={m.id}><tr className={cn(open && 'is-open', selected.has(m.id) && 'selected', sigaStatusOf(m) !== 'todo' && voceTone(data, m))}>
+            <td className="siga-check"><input type="checkbox" aria-label={`Seleziona ${m.date} ${m.description}`} checked={selected.has(m.id)} onChange={() => setSelected(flip(m.id))}/></td>
+            <td className="date-cell">{m.date}</td>
+            <td><button type="button" className="description" aria-expanded={open} onClick={() => setExpanded(flip(m.id))} title={[m.description, m.detail].filter(Boolean).join('\n')}>
+              <span className="description-text"><strong>{m.description}{files > 0 && <span className="clip-badge" title="Allegati su Google Drive"><Icon name="clip" size={12}/>{files}</span>}</strong><span>{m.detail}</span></span>
+              <span className="description-chevron"><Icon name="chevron" size={14}/></span>
+            </button></td>
+            <td className={cn('amount', m.direction === 'in' ? 'positive' : 'negative')}>{m.direction === 'in' ? '+' : '−'} {euro.format(m.amount)}</td>
+            <td className="siga-text" title={churches.join('\n')}>{churches.length > 1 ? `${churches.length} chiese` : churches[0] || <span className="siga-missing">Da assegnare</span>}</td>
+            <td className="siga-text">{categoryLabel(data, m.categoryId) || <span className="siga-missing">Da assegnare</span>}</td>
+            <td><select aria-label={`Stato SIGA: ${m.date} ${m.description}`} className={cn('row-select siga-select', sigaStatusOf(m))} value={sigaStatusOf(m)} onChange={e => onStatus([m.id], e.target.value as SigaStatus)}>
+              {SIGA_STATUSES.map(s => <option key={s} value={s}>{sigaLabel[s]}</option>)}
+            </select></td>
+          </tr>
+          {open && <tr className="detail-row"><td colSpan={7}><SigaDetail m={m} data={data} lookup={lookup} files={files} onAttach={() => onAttach(m)}/></td></tr>}
+          </Fragment>
+  }
   return <>
     <section className="page-heading">
       <div><p className="eyebrow">CONSOLIDAMENTO</p><h1>Registrazione SIGA</h1><p>Segna quali movimenti sono già stati registrati sul SIGA.</p></div>
@@ -1229,6 +1261,10 @@ function SigaPage({ movements, data, lookup, onStatus, attachmentCount, onAttach
       <div className="toolbar siga-toolbar">
         <div className="search"><Icon name="search" size={17}/><input value={search} onChange={e => setSearch(e.target.value)} placeholder="Cerca descrizione o importo..."/></div>
         <div className="filters">
+          <label className="category-rule"><input type="checkbox" checked={byDay} onChange={e => {
+            setByDay(e.target.checked)
+            localStorage.setItem('amministra-siga-by-day', String(e.target.checked))
+          }}/><span>Raggruppa per giorno</span></label>
           <select aria-label="Stato SIGA" value={status} onChange={e => setStatus(e.target.value as SigaStatus | 'all')}><option value="all">Tutti gli stati</option>{SIGA_STATUSES.map(s => <option key={s} value={s}>{sigaLabel[s]}</option>)}</select>
           <select aria-label="Chiesa" value={church} onChange={e => setChurch(e.target.value)}><option value="all">Tutte le chiese</option><option value="">Senza chiesa</option>{data.churches.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}</select>
           <VoceFilter data={data} value={voce} onChange={setVoce}/>
@@ -1248,25 +1284,32 @@ function SigaPage({ movements, data, lookup, onStatus, attachmentCount, onAttach
             <th className="siga-check"><input type="checkbox" aria-label="Seleziona tutti i movimenti visualizzati" checked={allChosen} onChange={() => setSelected(allChosen ? new Set() : new Set(visible.map(r => r.m.id)))}/></th>
             <th>Data</th><th>Descrizione</th><th className="siga-amount">Importo</th><th>Chiesa</th><th>Voce contabile</th><th>Stato SIGA</th>
           </tr></thead>
-          <tbody>{visible.map(({ m, churches }) => {
-            const open = expanded.has(m.id)
-            const files = attachmentCount(m.id)
-            return <Fragment key={m.id}><tr className={cn(open && 'is-open', selected.has(m.id) && 'selected', sigaStatusOf(m) !== 'todo' && voceTone(data, m))}>
-            <td className="siga-check"><input type="checkbox" aria-label={`Seleziona ${m.date} ${m.description}`} checked={selected.has(m.id)} onChange={() => setSelected(flip(m.id))}/></td>
-            <td className="date-cell">{m.date}</td>
-            <td><button type="button" className="description" aria-expanded={open} onClick={() => setExpanded(flip(m.id))} title={[m.description, m.detail].filter(Boolean).join('\n')}>
-              <span className="description-text"><strong>{m.description}{files > 0 && <span className="clip-badge" title="Allegati su Google Drive"><Icon name="clip" size={12}/>{files}</span>}</strong><span>{m.detail}</span></span>
-              <span className="description-chevron"><Icon name="chevron" size={14}/></span>
-            </button></td>
-            <td className={cn('amount', m.direction === 'in' ? 'positive' : 'negative')}>{m.direction === 'in' ? '+' : '−'} {euro.format(m.amount)}</td>
-            <td className="siga-text" title={churches.join('\n')}>{churches.length > 1 ? `${churches.length} chiese` : churches[0] || <span className="siga-missing">Da assegnare</span>}</td>
-            <td className="siga-text">{categoryLabel(data, m.categoryId) || <span className="siga-missing">Da assegnare</span>}</td>
-            <td><select aria-label={`Stato SIGA: ${m.date} ${m.description}`} className={cn('row-select siga-select', sigaStatusOf(m))} value={sigaStatusOf(m)} onChange={e => onStatus([m.id], e.target.value as SigaStatus)}>
-              {SIGA_STATUSES.map(s => <option key={s} value={s}>{sigaLabel[s]}</option>)}
-            </select></td>
-          </tr>
-          {open && <tr className="detail-row"><td colSpan={7}><SigaDetail m={m} data={data} lookup={lookup} files={files} onAttach={() => onAttach(m)}/></td></tr>}
-          </Fragment>})}</tbody>
+          <tbody>{!byDay ? visible.map(renderRow) : days.map(([day, list]) => {
+            const closed = closedDays.has(day)
+            const ids = list.map(row => row.m.id)
+            const all = ids.every(id => selected.has(id))
+            const sums = Object.values(sigaTotals(list.map(row => row.m)))
+            const income = sums.reduce((n, t) => n + t.in, 0)
+            const expenses = sums.reduce((n, t) => n + t.out, 0)
+            const doneCount = list.filter(row => sigaStatusOf(row.m) === 'done').length
+            return <Fragment key={day}>
+              <tr className="siga-day">
+                <td className="siga-check"><input type="checkbox" aria-label={`Seleziona tutti i movimenti del ${day}`} checked={all} onChange={() => setSelected(prev => {
+                  const next = new Set(prev)
+                  for (const id of ids) if (all) next.delete(id); else next.add(id)
+                  return next
+                })}/></td>
+                <td colSpan={6}><div>
+                  <button type="button" aria-expanded={!closed} onClick={() => setClosedDays(flip(day))}><span className="description-chevron"><Icon name="chevron" size={14}/></span><strong>{dayTitle(day)}</strong></button>
+                  <span>{list.length === 1 ? '1 movimento' : `${list.length} movimenti`}</span>
+                  {income > 0 && <span className="positive">+ {euro.format(income)}</span>}
+                  {expenses > 0 && <span className="negative">− {euro.format(expenses)}</span>}
+                  <span className={cn('siga-day-done', doneCount === list.length && 'complete')}>{doneCount} di {list.length} registrati</span>
+                </div></td>
+              </tr>
+              {!closed && list.map(renderRow)}
+            </Fragment>
+          })}</tbody>
         </table>
         {!visible.length && <div className="empty-state"><Icon name="search" size={28}/><strong>Nessun movimento trovato</strong><span>Prova a cambiare il periodo o i filtri.</span></div>}
       </div>

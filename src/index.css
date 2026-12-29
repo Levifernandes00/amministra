@@ -598,3 +598,13 @@ tbody tr.voce-row > td:first-child { box-shadow: inset 4px 0 var(--bar); }
 
 .siga-table .description { width: calc(100% + 16px); }
 .siga-table .pos-table td:first-child { color: #2c3c36; font-size: 12px; }
+
+/* Registrazione SIGA grouped by day */
+.siga-table tr.siga-day > td { height: 44px; padding-block: 6px; border-bottom-color: #dbe4df; background: #eef3f0; }
+.siga-day td > div { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 18px; color: #52615c; font-size: 12px; font-variant-numeric: tabular-nums; }
+.siga-day button { display: flex; align-items: center; gap: 8px; min-height: 32px; text-align: left; }
+.siga-day button strong { color: #1f312a; font-size: 13px; }
+.siga-day button[aria-expanded="true"] .description-chevron { transform: rotate(90deg); }
+.siga-day .positive { color: #226b43; font-weight: 700; }.siga-day .negative { color: #9c3f39; font-weight: 700; }
+.siga-day-done { margin-left: auto; }
+.siga-day-done.complete { color: #226b43; font-weight: 700; }
