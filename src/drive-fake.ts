@@ -13,6 +13,7 @@ const meta = (f: { version: number; user: string }): DriveMeta => ({ version: St
 export function fakeDrive(userName = 'Utente di prova'): DriveApi {
   return {
     async user() { return userName },
+    async email() { return localStorage.getItem('amministra-fake-email') || 'prova@example.com' },
     async createFile(content) {
       const s = read()
       const fileId = `fake-${Date.now()}`
