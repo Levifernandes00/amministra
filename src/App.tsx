@@ -892,6 +892,9 @@ function App() {
       </button>
     </aside>
 
+    <PhoneNav sections={NAV_SECTIONS.map(section => ({ ...section, items: section.pages.flatMap(id => nav.filter(item => item.id === id)) })).filter(section => section.items.length > 0)}
+      page={page} onPage={id => { setPage(id); window.scrollTo(0, 0) }}/>
+
     <main>
       <header className="topbar">
         <div className="mobile-brand"><div className="brand-mark"><Icon name="grid" size={16}/></div>Amministra</div>
@@ -1195,6 +1198,31 @@ function App() {
   </div>
 }
 
+type NavItem = { id: PageId; label: string; icon: string }
+
+/** Phones: the sections in a bar at the bottom; a section with several screens opens them in a small sheet. */
+function PhoneNav({ sections, page, onPage }: { sections: Array<{ title: string; icon: string; items: NavItem[] }>; page?: PageId; onPage: (id: PageId) => void }) {
+  const [open, setOpen] = useState('')
+  const shown = sections.find(s => s.title === open)
+  const go = (id: PageId) => { setOpen(''); onPage(id) }
+  return <div className="phone-nav">
+    {shown && <>
+      <div className="phone-nav-shade" onClick={() => setOpen('')}/>
+      <div className="phone-nav-sheet" id="phone-nav-sheet" role="group" aria-label={shown.title}>
+        {shown.items.map(item => <button type="button" key={item.id} className={cn(page === item.id && 'active')} aria-current={page === item.id ? 'page' : undefined} onClick={() => go(item.id)}>
+          <Icon name={item.icon} size={20}/>{item.label}
+        </button>)}
+      </div>
+    </>}
+    <nav aria-label="Menu">
+      {sections.map(s => <button type="button" key={s.title} className={cn((open ? open === s.title : s.items.some(i => i.id === page)) && 'active')}
+        aria-expanded={s.items.length > 1 ? open === s.title : undefined} onClick={() => s.items.length === 1 ? go(s.items[0].id) : setOpen(open === s.title ? '' : s.title)}>
+        <Icon name={s.icon} size={21}/><span>{s.title}</span>
+      </button>)}
+    </nav>
+  </div>
+}
+
 /** Shown when access control is on and this person has no screens (or is not signed in yet). */
 function NoAccess({ email, onConnect }: { email: string; onConnect: () => void }) {
   return <section className="registry-card no-access"><div className="empty-state"><Icon name="people" size={28}/>
@@ -1410,8 +1438,8 @@ function AccessPage({ people, email, userName, connected, onChange, onConnect }:
             const self = p.id === me // you cannot lock yourself out, so there is always an administrator
             return <tr key={p.id}>
               <td><strong>{p.name || p.id}{self && ' (tu)'}</strong>{p.name && <span>{p.id}</span>}</td>
-              <td><input type="checkbox" aria-label={`${p.id}: amministratore`} checked={p.admin} disabled={self} onChange={e => update({ ...p, admin: e.target.checked })}/></td>
-              {PAGES.map(page => <td key={page.id}><input type="checkbox" aria-label={`${p.id}: ${page.label}`} disabled={p.admin} checked={p.admin || p.pages.includes(page.id)}
+              <td data-label="Amministratore"><input type="checkbox" aria-label={`${p.id}: amministratore`} checked={p.admin} disabled={self} onChange={e => update({ ...p, admin: e.target.checked })}/></td>
+              {PAGES.map(page => <td key={page.id} data-label={page.label}><input type="checkbox" aria-label={`${p.id}: ${page.label}`} disabled={p.admin} checked={p.admin || p.pages.includes(page.id)}
                 onChange={e => update({ ...p, pages: e.target.checked ? [...p.pages, page.id] : p.pages.filter(x => x !== page.id) })}/></td>)}
               <td className="row-actions">{!self && <button type="button" className="danger" aria-label={`Togli ${p.id}`} onClick={() => {
                 if (window.confirm(`Togliere ${p.name || p.id}? Non vedrà più nessuna schermata.`)) onChange(people.filter(x => x.id !== p.id), 'Persona tolta')
@@ -1939,7 +1967,7 @@ function BalancesPage({ data, lookup, onOpening, onPieta }: { data: DataState; l
       {result && result.pietaActive && fundRow && <PietaDiagram data={data} rule={rule} rows={rows} fundRow={fundRow} sectorName={sectorName}/>}
       {result && <>
         <div className="table-wrap">
-          <table className="balance-table">
+          <table className="balance-table sector-table">
             <thead><tr><th>Settore</th><th>Saldo iniziale</th><th>Entrate</th><th>{rule.percent}% Opera della pietà</th><th>Spese</th><th>Saldo finale</th></tr></thead>
             <tbody>{rows.map(r => {
               const isOpen = openSector === r.sectorId
@@ -1955,11 +1983,11 @@ function BalancesPage({ data, lookup, onOpening, onPieta }: { data: DataState; l
                     <span className="description-chevron"><Icon name="chevron" size={14}/></span>
                     <span><strong>{sectorName(r.sectorId)}</strong><small>{note}</small></span>
                   </button></td>
-                  <td>{money(r.initial, true)}</td>
-                  <td className="positive">{money(r.in)}</td>
-                  <td className={cn('pieta-cell', r.pieta > 0 && 'received')}>{r.pieta ? <>{r.pieta > 0 ? '+' : '−'} {euro.format(Math.abs(r.pieta))}</> : '—'}</td>
-                  <td className="negative">{money(r.out)}</td>
-                  <td className="final">{money(r.final, true)}</td>
+                  <td data-label="Saldo iniziale">{money(r.initial, true)}</td>
+                  <td data-label="Entrate" className="positive">{money(r.in)}</td>
+                  <td data-label={`${rule.percent}% Opera della pietà`} className={cn('pieta-cell', r.pieta > 0 && 'received')}>{r.pieta ? <>{r.pieta > 0 ? '+' : '−'} {euro.format(Math.abs(r.pieta))}</> : '—'}</td>
+                  <td data-label="Spese" className="negative">{money(r.out)}</td>
+                  <td data-label="Saldo finale" className="final">{money(r.final, true)}</td>
                 </tr>
                 {isOpen && <tr className="detail-row"><td colSpan={6}>
                   <div className="balance-detail">
@@ -1993,7 +2021,7 @@ function BalancesPage({ data, lookup, onOpening, onPieta }: { data: DataState; l
                 </td></tr>}
               </Fragment>
             })}</tbody>
-            <tfoot><tr><td>Totale</td><td>{money(result.total.initial, true)}</td><td>{money(result.total.in)}</td><td className="pieta-cell">{totalPaid ? `${euro.format(totalPaid)} → cassa` : '—'}</td><td>{money(result.total.out)}</td><td>{money(result.total.final, true)}</td></tr></tfoot>
+            <tfoot><tr><td>Totale</td><td data-label="Saldo iniziale">{money(result.total.initial, true)}</td><td data-label="Entrate">{money(result.total.in)}</td><td data-label={`${rule.percent}% Opera della pietà`} className="pieta-cell">{totalPaid ? `${euro.format(totalPaid)} → cassa` : '—'}</td><td data-label="Spese">{money(result.total.out)}</td><td data-label="Saldo finale" className="final">{money(result.total.final, true)}</td></tr></tfoot>
           </table>
         </div>
         <div className="table-footer">

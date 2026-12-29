@@ -619,5 +619,142 @@ tbody tr.voce-row > td:first-child { box-shadow: inset 4px 0 var(--bar); }
 /* "Installa Amministra" popup */
 .install-card { display: grid; grid-template-columns: 44px 1fr; gap: 0 14px; }
 .install-card .card-suggestion-actions { grid-column: 1 / -1; }
-/* Phones: room for the theme and Drive buttons next to "Importa estratto" */
-@media (max-width: 700px) { .topbar { gap: 8px; }.topbar .drive-top { flex: 0 0 auto; margin-right: 0; }.topbar .primary { white-space: nowrap; }.mobile-brand { font-size: 0; }.mobile-brand .brand-mark { width: 34px; height: 34px; } }
+/* ---------- Phones (up to 700px) ---------- */
+.phone-nav { display: none; }
+@media (max-width: 700px) {
+  main { padding-bottom: calc(84px + env(safe-area-inset-bottom)); }
+
+  /* Menu at the bottom */
+  .phone-nav { display: block; }
+  .phone-nav nav { position: fixed; z-index: 42; inset: auto 0 0; height: calc(64px + env(safe-area-inset-bottom)); padding: 0 6px env(safe-area-inset-bottom); display: flex; background: #153b32; }
+  .phone-nav nav button { flex: 1; min-width: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; color: #a9c5bc; font-size: 11px; font-weight: 600; }
+  .phone-nav nav button.active { color: #d7f175; }
+  .phone-nav-shade { position: fixed; z-index: 40; inset: 0; background: rgba(9,28,23,.48); }
+  .phone-nav-sheet { position: fixed; z-index: 41; inset: auto 0 calc(64px + env(safe-area-inset-bottom)); padding: 10px 10px 12px; display: grid; gap: 2px; border-radius: 16px 16px 0 0; background: #1b493e; animation: rise .16s ease; }
+  .phone-nav-sheet button { min-height: 50px; display: flex; align-items: center; gap: 14px; padding: 0 14px; border-radius: 10px; color: #e3efeb; font-size: 16px; font-weight: 500; text-align: left; }
+  .phone-nav-sheet button.active { color: #fff; background: #28574b; box-shadow: inset 3px 0 #d7f175; }
+
+  /* Top bar: buttons, then the period on its own line */
+  .topbar { height: auto; min-height: 60px; padding: 10px 12px; flex-wrap: wrap; gap: 10px 8px; }
+  .topbar .drive-top { flex: 0 0 auto; margin-right: 0; }
+  .topbar .primary { white-space: nowrap; }
+  .mobile-brand { font-size: 0; }.mobile-brand .brand-mark { width: 34px; height: 34px; }
+  .topbar .period { order: 1; flex: 1 0 100%; display: block; padding: 0; border: 0; }
+  .topbar .period > span { display: none; }
+  .topbar .period .pp { margin: 0; }
+  .pp-step { flex: 0 0 auto; width: 42px; height: 40px; }.pp-trigger { flex: 1; min-width: 0; height: 40px; }
+  .topbar .pp-pop { left: 0; right: 0; }.topbar .pp-cal { width: auto; }
+  .pp-day { height: 40px; }
+
+  /* Headings and totals */
+  .page-heading, .registry-heading { padding: 20px 14px 16px; gap: 14px; }
+  .page-heading > div > p:last-child { margin-top: 5px; }
+  .heading-actions { flex-wrap: wrap; }.heading-actions button { flex: 1 1 40%; padding: 0 10px; }
+  .stats { padding: 0 12px 14px; gap: 8px; }
+  .stat-card { min-height: 0; padding: 12px; gap: 9px; }.stat-card small { font-size: 11px; }
+  .stats:not(.siga-stats) .stat-card:last-child { display: none; } /* the same count is in the progress bar above */
+  .siga-stats .stat-card { padding: 11px 14px; align-items: center; }.siga-stats .stat-dot { margin-top: 0; }
+  .siga-stats .stat-card > div:last-child { flex: 1; display: grid; grid-template-columns: 1fr auto; align-items: center; }
+  .siga-stats .stat-card span { margin: 0; }.siga-stats .stat-card strong { grid-row: span 2; }
+
+  /* Cards and filters */
+  .table-card, .registry-card { width: calc(100% - 24px); max-width: none; margin-bottom: 18px; }
+  .toolbar { padding: 12px; gap: 8px; }
+  .toolbar .search, .registry-tools .search { height: 44px; }
+  .toolbar .filters { display: grid; grid-template-columns: 1fr 1fr; }
+  .toolbar .filters select { width: 100%; height: 42px; padding: 0 28px 0 11px; font-size: 13px; }
+  .toolbar .category-rule { height: 42px; font-size: 12px; }
+  .siga-toolbar .category-rule { grid-column: 1 / -1; }
+  .table-footer { height: auto; min-height: 45px; padding: 10px 14px; gap: 10px; font-size: 11px; }
+
+  /* Movimenti and Registrazione SIGA: each row is a card */
+  .movements-table, .siga-table { display: block; min-width: 0; }
+  .movements-table tbody, .siga-table tbody { display: block; }
+  .movements-table colgroup, .siga-table colgroup, .movements-table thead { display: none; }
+  .movements-table tbody > tr, .siga-table tbody > tr { display: grid; align-items: center; gap: 10px 8px; padding: 13px 14px; border-bottom: 1px solid light-dark(#e3e9e6, #2c3833); }
+  .movements-table tbody > tr > td, .siga-table tbody > tr > td, .siga-table tr.siga-day > td { width: auto; min-width: 0; height: auto; padding: 0; border: 0; }
+  .movements-table tbody > tr { grid-template-columns: repeat(4, minmax(0, 1fr)); row-gap: 8px; }
+  .movements-table tbody > tr > td:first-child, .siga-table tbody > tr > td:first-child { padding-left: 0; }
+  .movements-table tr:not(.detail-row) > td:nth-child(1) { grid-area: 1 / 1; }
+  .movements-table tr:not(.detail-row) > td:nth-child(6) { grid-area: 1 / 2; }
+  .movements-table tr:not(.detail-row) > td:nth-child(3) { grid-area: 1 / 3 / auto / span 2; }
+  .movements-table tr:not(.detail-row) > td:nth-child(2) { grid-area: 2 / 1 / auto / -1; }
+  .movements-table tr:not(.detail-row) > td:nth-child(4) { grid-area: 3 / 1 / auto / -1; }
+  .movements-table tr:not(.detail-row) > td:nth-child(5) { grid-area: 4 / 1 / auto / -1; }
+  .siga-table tbody > tr { grid-template-columns: 26px minmax(0, 1fr) 128px; }
+  .siga-table tr:not(.detail-row):not(.siga-day) > td:nth-child(3) { grid-area: 2 / 1 / auto / -1; }
+  .siga-table tr:not(.detail-row):not(.siga-day) > td:nth-child(4) { grid-area: 1 / 3; }
+  .siga-table tr:not(.detail-row):not(.siga-day) > td:nth-child(5) { grid-area: 3 / 1 / auto / span 2; }
+  .siga-table tr:not(.detail-row):not(.siga-day) > td:nth-child(6) { grid-area: 4 / 1 / auto / span 2; }
+  .siga-table tr:not(.detail-row):not(.siga-day) > td:nth-child(7) { grid-area: 3 / 3 / span 2; }
+  .siga-table tr:not(.detail-row):not(.siga-day) { row-gap: 5px; }
+  .siga-table tr > td:nth-child(3) { margin-block: 4px; }
+  .siga-table .siga-select { width: 100%; }
+  .siga-table tbody > tr.siga-day { grid-template-columns: 26px minmax(0, 1fr); padding-block: 9px; background: light-dark(#eef3f0, #26322d); }
+  .siga-day td > div { gap: 2px 14px; }.siga-day button { flex: 1 0 100%; }
+  .siga-table thead, .siga-table thead tr { display: block; }
+  .siga-table thead th { display: none; }
+  .siga-table thead th.siga-check { height: 46px; display: flex; align-items: center; gap: 10px; padding: 0 14px; }
+  .siga-table thead th.siga-check::after { content: 'Seleziona tutti'; color: light-dark(#52615c, #b6c2bd); font-size: 12px; letter-spacing: 0; text-transform: none; }
+  .siga-check input, .access-table input { width: 21px; height: 21px; }
+  .movements-table tbody > tr.detail-row, .siga-table tbody > tr.detail-row { display: block; padding: 0 12px 14px; }
+  .detail-row .detail-panel { position: static; max-width: none; padding: 13px 14px; }
+  /* the colour covers the whole card, not each cell */
+  tbody tr.voce-row { background: var(--row); }
+  tbody tr.voce-row:hover, tbody tr.voce-row.is-open, .siga-table tr.voce-row.selected { background: var(--row-strong); }
+  .movements-table tbody > tr.voce-row, .siga-table tbody > tr.voce-row { box-shadow: inset 4px 0 var(--bar); }
+  .movements-table tbody > tr.voce-row > td, .siga-table tbody > tr.voce-row > td, .siga-table tr.selected > td, tbody tr.voce-row > td:first-child { background: transparent !important; box-shadow: none; }
+  .siga-table tr.selected { background: light-dark(#eaf4ee, #22332b); }
+  .description, .siga-table .description { width: calc(100% + 16px); }
+  .description-text strong { font-size: 14px; }.description-text span { font-size: 12px; }
+  .date-cell { font-size: 12px; }.amount { font-size: 15px; }
+  .row-select, .split-button { width: 100%; height: 42px; font-size: 12px; }.split-button { height: auto; }
+  .siga-text { font-size: 12px; }
+  /* always at hand while scrolling the list */
+  .siga-bulk { position: fixed; z-index: 30; inset: auto 0 calc(64px + env(safe-area-inset-bottom)); padding: 10px 12px; border-top: 1px solid light-dark(#dbe4df, #37453f); box-shadow: 0 -8px 24px rgba(10,40,31,.14); }
+  .siga-bulk { display: grid; grid-template-columns: repeat(3, 1fr); }
+  .siga-bulk > span { display: none; }.siga-bulk strong { grid-column: span 2; }.siga-bulk .link-button { grid-area: 1 / 3; margin: 0; justify-content: flex-end; }
+  .siga-bulk .secondary { min-height: 42px; padding: 0 6px; font-size: 13px; }
+  main:has(.siga-bulk) { padding-bottom: 190px; }
+
+  /* Saldi and Accessi: a card per row, each value with its label */
+  .sector-table, .access-table { display: block; min-width: 0; }
+  .sector-table thead, .access-table thead { display: none; }
+  .sector-table tbody, .sector-table tfoot, .access-table tbody { display: block; }
+  .sector-table tr:not(.detail-row):not(.sector-table .mini-table tr), .access-table tr { display: grid; grid-template-columns: 1fr 1fr; gap: 10px 16px; padding: 14px; border-bottom: 1px solid light-dark(#e3e9e6, #2c3833); }
+  .sector-table > tbody > tr:not(.detail-row) > td, .sector-table > tfoot > tr > td, .access-table tr > td { height: auto; padding: 0; border: 0; text-align: left !important; }
+  .sector-table > tbody > tr > td:first-child, .sector-table > tfoot > tr > td:first-child, .access-table tr > td:first-child { grid-column: 1 / -1; }
+  .sector-table td[data-label]::before { content: attr(data-label); display: block; margin-bottom: 2px; color: light-dark(#6f7d78, #a3aeaa); font-size: 11px; font-weight: 500; }
+  .sector-table > tbody > tr > td.final, .sector-table > tfoot > tr > td.final { grid-column: 1 / -1; font-size: 16px; }
+  .sector-table > tbody > tr.detail-row, .sector-table > tbody > tr.detail-row > td { display: block; }
+  .sector-table > tbody > tr.detail-row > td { padding: 12px; }
+  .sector-toggle strong { font-size: 15px; }.sector-toggle small { font-size: 12px; }
+  .balance-detail { padding: 12px; overflow-x: auto; }
+  .access-table td[data-label] { display: flex; align-items: center; gap: 10px; min-height: 32px; font-size: 13px; }
+  .access-table td[data-label]::after { content: attr(data-label); }
+  .access-table td strong { font-size: 15px; }.access-table td span { font-size: 12px; }
+  .access-table td.row-actions { grid-column: 1 / -1; margin: 0; }.access-table td.row-actions:empty { display: none; }
+  .access-form input { width: 100%; height: 44px; }
+  /* Report: a voce is either income or expense, so its net amount says it all */
+  .report-table { min-width: 0; }
+  .report-table tr > :nth-child(2):not(:last-child), .report-table tr > :nth-child(3):not(:last-child) { display: none; }
+
+  /* Registries */
+  .registry-tools { flex-wrap: wrap; padding: 12px; gap: 10px; }.registry-list { padding: 0 12px; }
+  .registry-row { gap: 11px; padding-block: 9px; }.entity-name strong { white-space: normal; font-size: 13px; }.entity-name span { font-size: 11px; }
+  .row-actions { margin-left: 0; gap: 0; }.row-actions button, .row-actions .icon-link { width: 38px; height: 40px; }
+  .fee-setting { width: 100%; flex-wrap: wrap; font-size: 12px; }.fee-setting .row-select { width: 100%; }
+  .group-header { padding: 12px; gap: 10px; }.group-header .row-actions { margin-left: auto; }.kind-toggle button { height: 34px; }
+
+  /* Windows and messages */
+  .modal-backdrop { padding: 10px; }
+  .modal { max-height: calc(100dvh - 20px); overflow-y: auto; }
+  .modal-footer { flex-wrap: wrap; }.modal-footer button { min-height: 44px; }
+  .field input, .field select { height: 46px; }
+  .pos-adjustment { flex-wrap: wrap; }.pos-adjustment .row-select { width: 100%; }
+  .toast, .card-suggestion { right: 12px; bottom: calc(76px + env(safe-area-inset-bottom)); }
+  .card-suggestion { width: calc(100vw - 24px); }.card-suggestion.above-toast { bottom: calc(132px + env(safe-area-inset-bottom)); }
+  .card-suggestion-actions button { min-height: 42px; }
+}
+/* iPhone zooms the page when a field with smaller text is tapped */
+@supports (-webkit-touch-callout: none) { @media (max-width: 700px) { input, select, textarea, .toolbar .filters select, .search input, .row-select, .field input, .field select, .pos-input { font-size: 16px !important; } } }
