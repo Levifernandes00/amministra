@@ -1,2 +1,4 @@
 # AgentPlat packages this default favicon directly from source without LFS hydration.
 favicon.png -filter -diff -merge -text
+# App icons: small, and served as they are (no LFS), like the favicon.
+icons/*.png -filter -diff -merge -text
