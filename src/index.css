@@ -21,7 +21,10 @@
 }
 .brand { height: 52px; display: flex; align-items: center; gap: 11px; padding: 0 8px; font: 700 20px 'Manrope'; letter-spacing: -.45px; }
 .brand-mark { width: 31px; height: 31px; border-radius: 9px; display: grid; place-items: center; color: #153b32; background: #d7f175; }
-.nav-title { margin: 33px 12px 10px; color: #83a49a; font-size: 10px; font-weight: 700; letter-spacing: 1.3px; }
+.nav-title { width: 100%; display: flex; align-items: center; justify-content: space-between; margin-top: 16px; padding: 4px 12px; border-radius: 6px; color: #8fb0a6; font-size: 10px; font-weight: 700; letter-spacing: 1.3px; text-align: left; text-transform: uppercase; }
+.nav-title:hover { color: #fff; }
+.nav-title svg { transform: rotate(90deg); transition: transform .15s; }
+.nav-title[aria-expanded="false"] svg { transform: none; }
 .nav-item { width: 100%; height: 45px; display: flex; align-items: center; gap: 12px; margin: 3px 0; padding: 0 12px; border-radius: 9px; color: #b8d0c8; font-size: 14px; font-weight: 500; text-align: left; transition: .15s; }
 .nav-item:hover { background: #1b493e; color: #fff; }
 .nav-item.active { color: #fff; background: #28574b; box-shadow: inset 3px 0 #d7f175; }
@@ -517,24 +520,27 @@ h1 { font-size: 25px; }
   .pp-presets p { width: 100%; }
 }
 
-/* Registrazione SIGA */
+/* Registrazione SIGA: fixed columns, so the status stays in view on small laptops instead of scrolling away */
+.siga-table { min-width: 800px; table-layout: fixed; }
+.siga-table th, .siga-table td { padding-inline: 10px; }
+.siga-col-check { width: 44px; }.siga-col-date { width: 88px; }.siga-col-amount { width: 116px; }
+.siga-col-church { width: 19%; }.siga-col-voce { width: 17%; }.siga-col-status { width: 142px; }
+.siga-select { width: 120px; font-size: 11px; font-weight: 700; }
+.siga-select option { color: #24352f; background: #fff; }
+.siga-select.todo { color: #fff; border-color: #b45650; background-color: #b45650; }
+.siga-select.pending { color: #3b2c08; border-color: #e0b04a; background-color: #f0c465; }
+.siga-select.done { color: #fff; border-color: #2c7850; background-color: #2c7850; }
 .siga-stats { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .stat-dot.amber { background: #d9a13b; }
 .siga-bulk { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px 18px; border-bottom: 1px solid #e9edeb; background: #f5faf7; color: #52615c; font-size: 12px; }
 .siga-bulk strong { color: #1f312a; }
 .siga-bulk .secondary { min-height: 32px; padding: 0 12px; font-size: 11px; }
 .siga-table tr.selected td { background: #f5faf7; }
-.siga-check { width: 42px; }
 .siga-check input, .access-table input { width: 16px; height: 16px; accent-color: #1c5a49; cursor: pointer; }
 .access-table input:disabled { cursor: not-allowed; }
-.siga-description { max-width: 340px; }
 th.siga-amount { text-align: right; }
-.siga-text { max-width: 210px; color: #384b44; font-size: 11px; }
+.siga-text { overflow-wrap: anywhere; color: #384b44; font-size: 11px; }
 .siga-missing { color: #a2592a; }
-.siga-toggle button { white-space: nowrap; }
-.siga-toggle button.active.todo { color: #fff; background: #b45650; }
-.siga-toggle button.active.pending { color: #3b2c08; background: #f0c465; }
-.siga-toggle button.active.done { color: #fff; background: #318358; }
 
 /* Accessi */
 .no-access { margin-top: 35px; }
@@ -550,3 +556,16 @@ th.siga-amount { text-align: right; }
 .access-table td.row-actions { display: table-cell; }
 .access-note { padding: 12px 18px; color: #6f7d78; font-size: 11px; }
 @media (max-width: 700px) { .siga-stats { grid-template-columns: 1fr; } .siga-toolbar { flex-direction: column; align-items: stretch; } .siga-toolbar .filters { flex-wrap: wrap; } }
+
+/* Side menu: every item stays reachable on low screens (tighter rows first, then it scrolls) */
+.sidebar nav { flex: 1; min-height: 0; overflow-y: auto; scrollbar-color: #3a695d transparent; }
+.sidebar .brand, .sidebar-bottom { flex: 0 0 auto; }
+/* Below 1181px the menu shows icons only, without section titles: nothing is hidden there. */
+@media (min-width: 1181px) { .nav-section.closed .nav-item:not(.active) { display: none; } }
+@media (max-width: 1180px) { .nav-section + .nav-section { margin-top: 5px; padding-top: 5px; border-top: 1px solid #2a5148; } }
+@media (max-height: 820px) {
+  .sidebar { padding-top: 14px; padding-bottom: 10px; }
+  .nav-title { margin-top: 7px; padding-block: 3px; }
+  .nav-item { height: 36px; margin: 1px 0; }
+}
+@media (max-height: 700px) { .sidebar { padding-top: 8px; }.nav-title { margin-top: 3px; padding-block: 1px; }.nav-item { height: 30px; margin: 0; font-size: 13px; }.sidebar-bottom { padding-top: 8px; } }

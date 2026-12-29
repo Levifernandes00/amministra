@@ -496,6 +496,14 @@ const PAGES = [
 ] as const
 const ACCESS_PAGE = { id: 'access', label: 'Accessi', icon: 'people' } as const
 type PageId = (typeof PAGES)[number]['id'] | 'access'
+/** Side menu sections. */
+const NAV_SECTIONS: Array<{ title: string; pages: PageId[] }> = [
+  { title: 'Movimenti', pages: ['movements', 'siga'] },
+  { title: 'Analisi', pages: ['balances', 'report'] },
+  { title: 'Anagrafiche', pages: ['churches', 'sectors', 'categories', 'suppliers', 'utilities'] },
+  { title: 'Controllo', pages: ['history', 'access'] },
+]
+const CLOSED_SECTIONS_KEY = 'amministra-closed-sections'
 
 function App() {
   const [data, setData, applyRemote, dirtyRef] = useStoredData()
@@ -835,6 +843,14 @@ function App() {
     notify('Elemento eliminato')
   }
 
+  const [closedSections, setClosedSections] = useState<string[]>(() => {
+    try { return JSON.parse(localStorage.getItem(CLOSED_SECTIONS_KEY) || '[]') } catch { return [] }
+  })
+  const toggleSection = (title: string) => {
+    const next = closedSections.includes(title) ? closedSections.filter(t => t !== title) : [...closedSections, title]
+    setClosedSections(next)
+    try { localStorage.setItem(CLOSED_SECTIONS_KEY, JSON.stringify(next)) } catch { /* only a preference */ }
+  }
   const access = accessFor(data.people, drive.email)
   const nav = [...PAGES, ACCESS_PAGE].filter(item => access.can(item.id))
   // A screen that is not allowed is never shown: fall back to the first allowed one.
@@ -844,12 +860,19 @@ function App() {
     <aside className="sidebar">
       <div className="brand"><div className="brand-mark"><Icon name="grid" size={17}/></div><span>Amministra</span></div>
       <nav>
-        <p className="nav-title">GESTIONE</p>
-        {nav.map(item => <button key={item.id} onClick={() => setPage(item.id)}
-          className={cn('nav-item', page === item.id && 'active')}>
-          <Icon name={item.icon}/><span>{item.label}</span>
-          {item.id === 'movements' && <b>{data.movements.length}</b>}
-        </button>)}
+        {NAV_SECTIONS.map(section => {
+          const items = section.pages.flatMap(id => nav.filter(item => item.id === id))
+          const closed = closedSections.includes(section.title)
+          // A closed section still shows the screen you are on.
+          return items.length > 0 && <div key={section.title} className={cn('nav-section', closed && 'closed')}>
+            <button type="button" className="nav-title" aria-expanded={!closed} onClick={() => toggleSection(section.title)}>{section.title}<Icon name="chevron" size={12}/></button>
+            {items.map(item => <button key={item.id} title={item.label} onClick={() => setPage(item.id)}
+              className={cn('nav-item', page === item.id && 'active')}>
+              <Icon name={item.icon}/><span>{item.label}</span>
+              {item.id === 'movements' && <b>{data.movements.length}</b>}
+            </button>)}
+          </div>
+        })}
       </nav>
       <button type="button" className={cn('sidebar-bottom drive-status', drive.status)} onClick={() => setDriveOpen(true)}>
         <div className="storage"><Icon name={drive.connected ? 'cloud' : 'check'} size={14}/><span>{driveStatusTitle(drive.status, drive.connected)}</span></div>
@@ -1215,6 +1238,7 @@ function SigaPage({ movements, data, lookup, onStatus }: {
       </div>}
       <div className="table-wrap">
         <table className="siga-table">
+          <colgroup><col className="siga-col-check"/><col className="siga-col-date"/><col/><col className="siga-col-amount"/><col className="siga-col-church"/><col className="siga-col-voce"/><col className="siga-col-status"/></colgroup>
           <thead><tr>
             <th className="siga-check"><input type="checkbox" aria-label="Seleziona tutti i movimenti visualizzati" checked={allChosen} onChange={() => setSelected(allChosen ? new Set() : new Set(visible.map(r => r.m.id)))}/></th>
             <th>Data</th><th>Descrizione</th><th className="siga-amount">Importo</th><th>Chiesa</th><th>Voce contabile</th><th>Stato SIGA</th>
@@ -1226,9 +1250,9 @@ function SigaPage({ movements, data, lookup, onStatus }: {
             <td className={cn('amount', m.direction === 'in' ? 'positive' : 'negative')}>{m.direction === 'in' ? '+' : '−'} {euro.format(m.amount)}</td>
             <td className="siga-text" title={churches.join('\n')}>{churches.length > 1 ? `${churches.length} chiese` : churches[0] || <span className="siga-missing">Da assegnare</span>}</td>
             <td className="siga-text">{categoryLabel(data, m.categoryId) || <span className="siga-missing">Da assegnare</span>}</td>
-            <td><div className="kind-toggle siga-toggle" role="group" aria-label="Stato SIGA">
-              {SIGA_STATUSES.map(s => <button type="button" key={s} aria-pressed={sigaStatusOf(m) === s} className={cn(s, sigaStatusOf(m) === s && 'active')} onClick={() => onStatus([m.id], s)}>{sigaLabel[s]}</button>)}
-            </div></td>
+            <td><select aria-label={`Stato SIGA: ${m.date} ${m.description}`} className={cn('row-select siga-select', sigaStatusOf(m))} value={sigaStatusOf(m)} onChange={e => onStatus([m.id], e.target.value as SigaStatus)}>
+              {SIGA_STATUSES.map(s => <option key={s} value={s}>{sigaLabel[s]}</option>)}
+            </select></td>
           </tr>)}</tbody>
         </table>
         {!visible.length && <div className="empty-state"><Icon name="search" size={28}/><strong>Nessun movimento trovato</strong><span>Prova a cambiare il periodo o i filtri.</span></div>}
