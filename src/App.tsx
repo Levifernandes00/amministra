@@ -1240,7 +1240,7 @@ function SigaPage({ movements, data, lookup, onStatus }: {
             <th className="siga-check"><input type="checkbox" aria-label="Seleziona tutti i movimenti visualizzati" checked={allChosen} onChange={() => setSelected(allChosen ? new Set() : new Set(visible.map(r => r.m.id)))}/></th>
             <th>Data</th><th>Descrizione</th><th className="siga-amount">Importo</th><th>Chiesa</th><th>Voce contabile</th><th>Stato SIGA</th>
           </tr></thead>
-          <tbody>{visible.map(({ m, churches }) => <tr key={m.id} className={cn(selected.has(m.id) && 'selected', voceTone(data, m))}>
+          <tbody>{visible.map(({ m, churches }) => <tr key={m.id} className={cn(selected.has(m.id) && 'selected', sigaStatusOf(m) !== 'todo' && voceTone(data, m))}>
             <td className="siga-check"><input type="checkbox" aria-label={`Seleziona ${m.date} ${m.description}`} checked={selected.has(m.id)} onChange={() => toggle(m.id)}/></td>
             <td className="date-cell">{m.date}</td>
             <td><div className="description-text siga-description" title={[m.description, m.detail].filter(Boolean).join('\n')}><strong>{m.description}</strong><span>{m.detail}</span></div></td>
