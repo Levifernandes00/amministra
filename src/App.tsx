@@ -21,6 +21,7 @@ import {
 } from './suppliers'
 
 import { Person, accessEnabled, accessFor, personId } from './access'
+import { applyTheme, savedTheme } from './theme'
 import { matchesSearch } from './search'
 import { SIGA_STATUSES, SigaStatus, sigaLabel, sigaStatusOf, sigaTotals } from './siga'
 
@@ -276,6 +277,8 @@ function Icon({ name, size = 18 }: { name: string; size?: number }) {
     cloud: <path d="M7 18h10a4 4 0 0 0 .5-7.97A6 6 0 0 0 6 9.5 4.25 4.25 0 0 0 7 18Z"/>,
     clock: <><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></>,
     bolt: <path d="M13 3 5 13.5h6L10 21l8-10.5h-6L13 3Z"/>,
+    moon: <path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5Z"/>,
+    sun: <><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2M12 19.5v2M2.5 12h2M19.5 12h2M5.3 5.3l1.4 1.4M17.3 17.3l1.4 1.4M5.3 18.7l1.4-1.4M17.3 6.7l1.4-1.4"/></>,
     checklist: <><path d="m4 6 1.5 1.5L8 5M4 12l1.5 1.5L8 11M4 18l1.5 1.5L8 17"/><path d="M12 6.5h8M12 12.5h8M12 18.5h8"/></>,
     people: <><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20a6.5 6.5 0 0 1 13 0M16 4.8a3.5 3.5 0 0 1 0 6.4M18 14.2a6.5 6.5 0 0 1 3.5 5.8"/></>,
     clip: <path d="m20 11.5-8.3 8.3a5 5 0 0 1-7.1-7.1l8.6-8.6a3.3 3.3 0 0 1 4.7 4.7l-8.6 8.6a1.7 1.7 0 0 1-2.4-2.4l7.9-7.9"/>,
@@ -543,6 +546,9 @@ function App() {
 
   const drive = useDriveSync({ data, applyRemote, dirtyRef, normalize: migrate, notify })
   const [driveOpen, setDriveOpen] = useState(false)
+  const [theme, setTheme] = useState(savedTheme)
+  useEffect(() => applyTheme(theme), [theme])
+  const themeAction = theme === 'dark' ? 'Passa al tema chiaro' : 'Passa al tema scuro'
   const files = useAttachments({
     dataFileId: drive.fileId, connected: drive.connected, mode: drive.mode, user: drive.user,
     folderId: data.driveFolderId || '',
@@ -892,6 +898,7 @@ function App() {
           <PeriodPicker period={period} statements={statements} compact/>
         </div>}
         <button className={cn('drive-top', drive.status)} title={driveStatusTitle(drive.status, drive.connected)} onClick={() => setDriveOpen(true)}><Icon name="cloud" size={17}/></button>
+        <button type="button" className="theme-toggle" title={themeAction} aria-label={themeAction} onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}><Icon name={theme === 'dark' ? 'sun' : 'moon'} size={17}/></button>
         {access.can('movements') && <button className="primary" onClick={() => setImportOpen(true)}><Icon name="upload" size={17}/> Importa estratto</button>}
       </header>
 
