@@ -21,6 +21,7 @@ import {
 } from './suppliers'
 
 import { Person, accessEnabled, accessFor, personId } from './access'
+import { useInstall } from './install'
 import { applyTheme, savedTheme } from './theme'
 import { matchesSearch } from './search'
 import { SIGA_STATUSES, SigaStatus, sigaLabel, sigaStatusOf, sigaTotals } from './siga'
@@ -546,6 +547,7 @@ function App() {
 
   const drive = useDriveSync({ data, applyRemote, dirtyRef, normalize: migrate, notify })
   const [driveOpen, setDriveOpen] = useState(false)
+  const appInstall = useInstall()
   const [theme, setTheme] = useState(savedTheme)
   useEffect(() => applyTheme(theme), [theme])
   const themeAction = theme === 'dark' ? 'Passa al tema chiaro' : 'Passa al tema scuro'
@@ -1175,6 +1177,18 @@ function App() {
       <div className="card-suggestion-actions">
         <button className="secondary" onClick={declineCards}>No</button>
         <button className="primary" onClick={learnCards}>Ricorda</button>
+      </div>
+    </div>}
+    {appInstall.mode && !cardSuggestion && <div className={cn('card-suggestion install-card', toast && 'above-toast')} role="dialog" aria-label="Installa Amministra">
+      <img src="/icons/icon-192.png" alt="" width={44} height={44}/>
+      <div className="card-suggestion-text">
+        <strong>Installa Amministra</strong>
+        <span>{appInstall.mode === 'button' ? 'Aprila come un\'app, con la sua icona e la sua finestra.'
+          : 'Tocca Condividi e poi “Aggiungi alla schermata Home” per averla come app.'}</span>
+      </div>
+      <div className="card-suggestion-actions">
+        <button className="secondary" onClick={appInstall.later}>{appInstall.mode === 'button' ? 'Non ora' : 'Ho capito'}</button>
+        {appInstall.mode === 'button' && <button className="primary" onClick={appInstall.install}>Installa</button>}
       </div>
     </div>}
     {toast && <div className="toast"><Icon name="check" size={16}/>{toast}</div>}

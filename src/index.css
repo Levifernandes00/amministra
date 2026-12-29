@@ -615,3 +615,9 @@ tbody tr.voce-row > td:first-child { box-shadow: inset 4px 0 var(--bar); }
 /* Light/dark theme button */
 .theme-toggle { flex: 0 0 auto; width: 39px; height: 39px; display: grid; place-items: center; border: 1px solid light-dark(#d6dfda, #37453f); border-radius: 8px; color: light-dark(#31433d, #cbd8d2); background: light-dark(#fff, #17211d); transition: background .15s; }
 .theme-toggle:hover { background: light-dark(#f2f6f4, #22302a); }
+
+/* "Installa Amministra" popup */
+.install-card { display: grid; grid-template-columns: 44px 1fr; gap: 0 14px; }
+.install-card .card-suggestion-actions { grid-column: 1 / -1; }
+/* Phones: room for the theme and Drive buttons next to "Importa estratto" */
+@media (max-width: 700px) { .topbar { gap: 8px; }.topbar .drive-top { flex: 0 0 auto; margin-right: 0; }.topbar .primary { white-space: nowrap; }.mobile-brand { font-size: 0; }.mobile-brand .brand-mark { width: 34px; height: 34px; } }
