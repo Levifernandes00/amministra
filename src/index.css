@@ -516,3 +516,37 @@ h1 { font-size: 25px; }
   .pp-presets { width: auto; flex-direction: row; flex-wrap: wrap; border-right: 0; border-bottom: 1px solid #edf1ef; border-radius: 13px 13px 0 0; }
   .pp-presets p { width: 100%; }
 }
+
+/* Registrazione SIGA */
+.siga-stats { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.stat-dot.amber { background: #d9a13b; }
+.siga-bulk { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px 18px; border-bottom: 1px solid #e9edeb; background: #f5faf7; color: #52615c; font-size: 12px; }
+.siga-bulk strong { color: #1f312a; }
+.siga-bulk .secondary { min-height: 32px; padding: 0 12px; font-size: 11px; }
+.siga-table tr.selected td { background: #f5faf7; }
+.siga-check { width: 42px; }
+.siga-check input, .access-table input { width: 16px; height: 16px; accent-color: #1c5a49; cursor: pointer; }
+.access-table input:disabled { cursor: not-allowed; }
+.siga-description { max-width: 340px; }
+th.siga-amount { text-align: right; }
+.siga-text { max-width: 210px; color: #384b44; font-size: 11px; }
+.siga-missing { color: #a2592a; }
+.siga-toggle button { white-space: nowrap; }
+.siga-toggle button.active.todo { color: #fff; background: #b45650; }
+.siga-toggle button.active.pending { color: #3b2c08; background: #f0c465; }
+.siga-toggle button.active.done { color: #fff; background: #318358; }
+
+/* Accessi */
+.no-access { margin-top: 35px; }
+.no-access .primary, .access-start .primary { margin-top: 16px; }
+.access-start { padding: 24px; text-align: center; }
+.access-form { justify-content: flex-start; flex-wrap: wrap; }
+.access-form input { width: 230px; height: 38px; padding: 0 12px; border: 1px solid #dce3df; border-radius: 8px; color: #24352f; font-size: 12px; }
+.access-table th:not(:first-child), .access-table td:not(:first-child) { text-align: center; }
+.access-table th:not(:first-child) { padding: 8px; }
+.access-table td strong, .access-table td span { display: block; }
+.access-table td strong { color: #22342d; font-size: 12px; }
+.access-table td span { margin-top: 3px; color: #6f7d78; font-size: 11px; }
+.access-table td.row-actions { display: table-cell; }
+.access-note { padding: 12px 18px; color: #6f7d78; font-size: 11px; }
+@media (max-width: 700px) { .siga-stats { grid-template-columns: 1fr; } .siga-toolbar { flex-direction: column; align-items: stretch; } .siga-toolbar .filters { flex-wrap: wrap; } }

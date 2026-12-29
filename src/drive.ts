@@ -177,6 +177,11 @@ export const googleDrive: DriveApi = {
     const j = await (await call(`${API}/about?fields=user(displayName,emailAddress)`)).json()
     return j.user?.displayName || j.user?.emailAddress || 'Utente Google'
   },
+  async email() {
+    if (serverProfile?.email) return serverProfile.email
+    const j = await (await call('https://openidconnect.googleapis.com/v1/userinfo')).json()
+    return j.email || ''
+  },
   async createFile(content) {
     const folder = await (await call(`${API}/files?fields=id`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },

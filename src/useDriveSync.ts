@@ -8,6 +8,7 @@ import { AuthError, DriveApi, SyncState, createShared, openShared, syncOnce } fr
 
 const STATE_KEY = 'amministra-drive'
 const USER_KEY = 'amministra-drive-user'
+const EMAIL_KEY = 'amministra-drive-email'
 const SAVE_DELAY = 3000
 const POLL_EVERY = 20000
 
@@ -47,6 +48,8 @@ export function useDriveSync<D extends HistoryDoc>(params: {
   const [error, setError] = useState('')
   const [lastSync, setLastSync] = useState<Date | null>(null)
   const [user, setUser] = useState(() => localStorage.getItem(USER_KEY) || '')
+  const [email, setEmail] = useState(() => localStorage.getItem(EMAIL_KEY) || '')
+  const emailChecked = useRef(false) // the saved e-mail is confirmed with Google once per visit
   const dataRef = useRef(data)
   const stateRef = useRef(state)
   const running = useRef(false)
@@ -77,6 +80,16 @@ export function useDriveSync<D extends HistoryDoc>(params: {
     return true
   }, [])
 
+  /** Learns the signed-in e-mail (used by the access rules). Never blocks the sync: on failure it is retried later. */
+  const learnEmail = useCallback(async (api: DriveApi) => {
+    if (emailChecked.current) return
+    const found = await api.email().catch(() => '')
+    if (!found) return
+    emailChecked.current = true
+    setEmail(found)
+    localStorage.setItem(EMAIL_KEY, found)
+  }, [])
+
   const runSync = useCallback(async () => {
     const current = stateRef.current
     if (!current || running.current) return
@@ -87,6 +100,7 @@ export function useDriveSync<D extends HistoryDoc>(params: {
     if (wasDirty) setStatus('saving')
     try {
       const api = await getApi()
+      await learnEmail(api)
       const result = await syncOnce({ api, state: current, local: snapshot, dirty: wasDirty, user: userRef.current || 'Utente', normalize })
       remember(result.state)
       if (result.data) {
@@ -109,7 +123,7 @@ export function useDriveSync<D extends HistoryDoc>(params: {
     } finally {
       running.current = false
     }
-  }, [applyRemote, dirtyRef, ensureAccess, normalize, notify, remember])
+  }, [applyRemote, dirtyRef, ensureAccess, learnEmail, normalize, notify, remember])
 
   // Save 3 s after a change.
   useEffect(() => {
@@ -201,7 +215,10 @@ export function useDriveSync<D extends HistoryDoc>(params: {
     setError('')
     try {
       if (!driveConfig.fake) await (await import('./drive')).signIn(true)
-      const name = await (await getApi()).user()
+      const api = await getApi()
+      const name = await api.user()
+      emailChecked.current = false // maybe another account
+      await learnEmail(api)
       setUser(name)
       userRef.current = name
       localStorage.setItem(USER_KEY, name)
@@ -212,7 +229,7 @@ export function useDriveSync<D extends HistoryDoc>(params: {
       setError(e instanceof Error ? e.message : 'Accesso non riuscito')
       return null
     }
-  }, [])
+  }, [learnEmail])
 
   const createFile = useCallback(async () => {
     setStatus('connecting')
@@ -265,7 +282,7 @@ export function useDriveSync<D extends HistoryDoc>(params: {
   const history: HistoryEntry[] = state?.base.history || []
   return {
     configured: driveConfigured, connected: Boolean(state), fileId: state?.fileId || '',
-    status, error, lastSync, user, history, mode, afterLogin, clearAfterLogin: () => setAfterLogin(false),
+    status, error, lastSync, user, email, history, mode, afterLogin, clearAfterLogin: () => setAfterLogin(false),
     signIn, createFile, openFile, pickFile, disconnect, reconnect, syncNow: runSync,
   }
 }

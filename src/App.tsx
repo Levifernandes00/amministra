@@ -20,6 +20,9 @@ import {
   rentKeywords, undoUnmatchedChurches,
 } from './suppliers'
 
+import { Person, accessEnabled, accessFor, personId } from './access'
+import { SIGA_STATUSES, SigaStatus, sigaLabel, sigaStatusOf, sigaTotals } from './siga'
+
 type Entity = { id: string; name: string; sectorId?: string; groupId?: string; cards?: string[]; openingBalance?: number }
 type GroupKind = 'in' | 'out' | 'both'
 type Group = { id: string; name: string; kind: GroupKind }
@@ -40,6 +43,7 @@ type Movement = {
   posAdjustments?: PosAdjustment[]
   posChurchOverrides?: Record<string, string>
   posManual?: boolean
+  sigaStatus?: SigaStatus // entered in SIGA? missing = "Non fatto"
 }
 type ImportRecord = {
   id: string; name: string; month: string; count: number; createdAt: string
@@ -71,6 +75,7 @@ type DataState = {
   incomeVoci?: boolean // migration done: SumUp → POS and cash deposits → DEPOSITI on income without a voce
   supplierMatch?: boolean // migration done: code-only "voce only if" moved to the supplier's contract condition
   attachments?: Attachment[] // files on Drive: attachments of movements, suppliers, meters, and imported files
+  people?: Person[] // who sees which screens ("Accessi"); empty = everyone sees everything
   driveFolderId?: string // the Drive folder that holds the shared data file (where attachments go)
   driveFolders?: Record<string, string> // its subfolders by path ("Allegati/Movimenti/2026-12" → folder id)
 }
@@ -270,6 +275,8 @@ function Icon({ name, size = 18 }: { name: string; size?: number }) {
     cloud: <path d="M7 18h10a4 4 0 0 0 .5-7.97A6 6 0 0 0 6 9.5 4.25 4.25 0 0 0 7 18Z"/>,
     clock: <><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></>,
     bolt: <path d="M13 3 5 13.5h6L10 21l8-10.5h-6L13 3Z"/>,
+    checklist: <><path d="m4 6 1.5 1.5L8 5M4 12l1.5 1.5L8 11M4 18l1.5 1.5L8 17"/><path d="M12 6.5h8M12 12.5h8M12 18.5h8"/></>,
+    people: <><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20a6.5 6.5 0 0 1 13 0M16 4.8a3.5 3.5 0 0 1 0 6.4M18 14.2a6.5 6.5 0 0 1 3.5 5.8"/></>,
     clip: <path d="m20 11.5-8.3 8.3a5 5 0 0 1-7.1-7.1l8.6-8.6a3.3 3.3 0 0 1 4.7 4.7l-8.6 8.6a1.7 1.7 0 0 1-2.4-2.4l7.9-7.9"/>,
     external: <><path d="M14 4h6v6M20 4l-9 9"/><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></>,
     receipt: <><path d="M6 3h12v18l-3-2-3 2-3-2-3 2V3Z"/><path d="M9 8h6M9 12h6M9 16h3"/></>,
@@ -311,7 +318,7 @@ function dedupeMovements(movements: Movement[]) {
   const byKey = new Map<string, Movement[]>()
   for (const m of movements) byKey.set(movementKey(m), [...(byKey.get(movementKey(m)) || []), m])
   const drop = new Set<string>()
-  const score = (m: Movement) => (m.churchId || isSplit(m) ? 1 : 0) + (m.categoryId ? 1 : 0)
+  const score = (m: Movement) => (m.churchId || isSplit(m) ? 1 : 0) + (m.categoryId ? 1 : 0) + (m.sigaStatus ? 1 : 0)
   for (const copies of byKey.values()) {
     if (copies.length < 2) continue
     const perImport = new Map<string, number>()
@@ -474,9 +481,25 @@ function useStoredData() {
   return [data, setData, applyRemote, dirtyRef] as const
 }
 
+/** The screens, in menu order. "Accessi" is listed separately: only administrators see it. */
+const PAGES = [
+  { id: 'movements', label: 'Movimenti', icon: 'arrows' },
+  { id: 'siga', label: 'Registrazione SIGA', icon: 'checklist' },
+  { id: 'balances', label: 'Saldi', icon: 'wallet' },
+  { id: 'report', label: 'Report', icon: 'chart' },
+  { id: 'churches', label: 'Chiese', icon: 'church' },
+  { id: 'categories', label: 'Voci contabili', icon: 'tags' },
+  { id: 'suppliers', label: 'Fornitori', icon: 'receipt' },
+  { id: 'utilities', label: 'Utenze', icon: 'bolt' },
+  { id: 'sectors', label: 'Settori', icon: 'layers' },
+  { id: 'history', label: 'Storico', icon: 'clock' },
+] as const
+const ACCESS_PAGE = { id: 'access', label: 'Accessi', icon: 'people' } as const
+type PageId = (typeof PAGES)[number]['id'] | 'access'
+
 function App() {
   const [data, setData, applyRemote, dirtyRef] = useStoredData()
-  const [page, setPage] = useState<'movements' | 'balances' | 'report' | 'churches' | 'categories' | 'suppliers' | 'utilities' | 'sectors' | 'history'>('movements')
+  const [chosenPage, setPage] = useState<PageId>('movements')
   const [editingUtility, setEditingUtility] = useState<{ utility?: Utility; code?: string } | null>(null)
   const [openingOpen, setOpeningOpen] = useState(false)
   const [pietaOpen, setPietaOpen] = useState(false)
@@ -560,6 +583,14 @@ function App() {
   }
   // Back from Google's sign-in page: reopen the Drive window at "create / open file".
   useEffect(() => { if (drive.afterLogin) setDriveOpen(true) }, [drive.afterLogin])
+
+  const setSigaStatus = (ids: string[], sigaStatus: SigaStatus) => {
+    const chosen = new Set(ids)
+    // "Non fatto" is the absence of a status, as in movements never marked.
+    setData(d => ({ ...d, movements: d.movements.map(m => chosen.has(m.id) && sigaStatusOf(m) !== sigaStatus
+      ? { ...m, sigaStatus: sigaStatus === 'todo' ? undefined : sigaStatus } : m) }))
+    if (ids.length > 1) notify(`${ids.length} movimenti segnati “${sigaLabel[sigaStatus]}”`)
+  }
 
   const updateMovement = (id: string, patch: Partial<Movement>) =>
     setData(d => ({ ...d, movements: d.movements.map(m => m.id === id ? { ...m, ...patch } : m) }))
@@ -804,17 +835,10 @@ function App() {
     notify('Elemento eliminato')
   }
 
-  const nav = [
-    { id: 'movements', label: 'Movimenti', icon: 'arrows' },
-    { id: 'balances', label: 'Saldi', icon: 'wallet' },
-    { id: 'report', label: 'Report', icon: 'chart' },
-    { id: 'churches', label: 'Chiese', icon: 'church' },
-    { id: 'categories', label: 'Voci contabili', icon: 'tags' },
-    { id: 'suppliers', label: 'Fornitori', icon: 'receipt' },
-    { id: 'utilities', label: 'Utenze', icon: 'bolt' },
-    { id: 'sectors', label: 'Settori', icon: 'layers' },
-    { id: 'history', label: 'Storico', icon: 'clock' },
-  ] as const
+  const access = accessFor(data.people, drive.email)
+  const nav = [...PAGES, ACCESS_PAGE].filter(item => access.can(item.id))
+  // A screen that is not allowed is never shown: fall back to the first allowed one.
+  const page = nav.some(item => item.id === chosenPage) ? chosenPage : nav[0]?.id
 
   return <div className="app-shell">
     <aside className="sidebar">
@@ -836,15 +860,19 @@ function App() {
     <main>
       <header className="topbar">
         <div className="mobile-brand"><div className="brand-mark"><Icon name="grid" size={16}/></div>Amministra</div>
-        {page === 'movements' && <div className="period">
+        {(page === 'movements' || page === 'siga') && <div className="period">
           <span>Periodo</span>
           <PeriodPicker period={period} statements={statements} compact/>
         </div>}
         <button className={cn('drive-top', drive.status)} title={driveStatusTitle(drive.status, drive.connected)} onClick={() => setDriveOpen(true)}><Icon name="cloud" size={17}/></button>
-        <button className="primary" onClick={() => setImportOpen(true)}><Icon name="upload" size={17}/> Importa estratto</button>
+        {access.can('movements') && <button className="primary" onClick={() => setImportOpen(true)}><Icon name="upload" size={17}/> Importa estratto</button>}
       </header>
 
-      {page === 'movements' ? <>
+      {!page ? <NoAccess email={drive.email} onConnect={() => setDriveOpen(true)}/>
+      : page === 'siga' ? <SigaPage movements={periodMovements} data={data} lookup={lookup} onStatus={setSigaStatus}/>
+      : page === 'access' ? <AccessPage people={data.people || []} email={drive.email} userName={drive.user} connected={drive.connected}
+        onChange={(people, message) => { setData(d => ({ ...d, people })); notify(message) }} onConnect={() => setDriveOpen(true)}/>
+      : page === 'movements' ? <>
         <section className="page-heading">
           <div><p className="eyebrow">RICONCILIAZIONE MENSILE</p><h1>Movimenti bancari</h1><p>Assegna una chiesa e una voce contabile a ogni movimento.</p></div>
           <div className="progress-card">
@@ -1120,6 +1148,152 @@ function App() {
     </div>}
     {toast && <div className="toast"><Icon name="check" size={16}/>{toast}</div>}
   </div>
+}
+
+/** Shown when access control is on and this person has no screens (or is not signed in yet). */
+function NoAccess({ email, onConnect }: { email: string; onConnect: () => void }) {
+  return <section className="registry-card no-access"><div className="empty-state"><Icon name="people" size={28}/>
+    {email ? <><strong>Non hai ancora accesso a nessuna schermata</strong><span>Chiedi a un amministratore di aggiungere {email} nella schermata Accessi.</span></>
+      : <><strong>Accedi con Google per vedere le tue schermate</strong><span>L'accesso alle schermate dipende dal tuo account Google.</span><button className="primary" onClick={onConnect}>Google Drive</button></>}
+  </div></section>
+}
+
+function SigaPage({ movements, data, lookup, onStatus }: {
+  movements: Movement[]; data: DataState; lookup: Lookup; onStatus: (ids: string[], status: SigaStatus) => void
+}) {
+  const [search, setSearch] = useState('')
+  const [status, setStatus] = useState<SigaStatus | 'all'>('all')
+  const [church, setChurch] = useState('all')
+  const [direction, setDirection] = useState('all')
+  const [selected, setSelected] = useState<Set<string>>(() => new Set())
+  const rows = useMemo(() => movements.map(m => {
+    // A split row stays one row: it lists all of its churches.
+    const ids = isSplit(m) ? [...new Set(posSplit(m, lookup.txById, data.churches).parts.map(p => p.churchId))] : [m.churchId]
+    return { m, churchIds: ids, churches: ids.map(id => data.churches.find(c => c.id === id)?.name || '').filter(Boolean) }
+  }), [movements, lookup, data.churches])
+  const q = search.trim().toLowerCase()
+  const visible = rows.filter(({ m, churchIds }) => (!q || `${m.description} ${m.detail}`.toLowerCase().includes(q))
+    && (status === 'all' || sigaStatusOf(m) === status)
+    && (church === 'all' || churchIds.includes(church))
+    && (direction === 'all' || m.direction === direction))
+  // Only rows on screen can be changed together, so a filter never leaves hidden rows selected.
+  const chosen = visible.filter(r => selected.has(r.m.id)).map(r => r.m.id)
+  const allChosen = visible.length > 0 && chosen.length === visible.length
+  const totals = sigaTotals(movements)
+  const tones: Record<SigaStatus, string> = { todo: 'red', pending: 'amber', done: 'green' }
+  const toggle = (id: string) => setSelected(prev => {
+    const next = new Set(prev)
+    if (next.has(id)) next.delete(id); else next.add(id)
+    return next
+  })
+  return <>
+    <section className="page-heading">
+      <div><p className="eyebrow">CONSOLIDAMENTO</p><h1>Registrazione SIGA</h1><p>Segna quali movimenti sono già stati registrati sul SIGA.</p></div>
+      <div className="progress-card">
+        <div><strong>{totals.done.count} di {movements.length}</strong><span>registrati</span></div>
+        <div className="progress-track"><i style={{ width: `${movements.length ? totals.done.count / movements.length * 100 : 0}%` }}/></div>
+      </div>
+    </section>
+    <section className="stats siga-stats">
+      {SIGA_STATUSES.map(s => <Stat key={s} label={sigaLabel[s]} value={String(totals[s].count)} tone={tones[s]}
+        note={`Entrate ${euro.format(totals[s].in)} · Uscite ${euro.format(totals[s].out)}`}/>)}
+    </section>
+    <section className="table-card">
+      <div className="toolbar siga-toolbar">
+        <div className="search"><Icon name="search" size={17}/><input value={search} onChange={e => setSearch(e.target.value)} placeholder="Cerca descrizione..."/></div>
+        <div className="filters">
+          <select aria-label="Stato SIGA" value={status} onChange={e => setStatus(e.target.value as SigaStatus | 'all')}><option value="all">Tutti gli stati</option>{SIGA_STATUSES.map(s => <option key={s} value={s}>{sigaLabel[s]}</option>)}</select>
+          <select aria-label="Chiesa" value={church} onChange={e => setChurch(e.target.value)}><option value="all">Tutte le chiese</option><option value="">Senza chiesa</option>{data.churches.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}</select>
+          <select aria-label="Tipo" value={direction} onChange={e => setDirection(e.target.value)}><option value="all">Tutti i tipi</option><option value="in">Entrate</option><option value="out">Uscite</option></select>
+        </div>
+      </div>
+      {chosen.length > 0 && <div className="siga-bulk" role="group" aria-label="Cambia i movimenti selezionati">
+        <strong>{chosen.length === 1 ? '1 selezionato' : `${chosen.length} selezionati`}</strong>
+        <span>Segna come</span>
+        {SIGA_STATUSES.map(s => <button type="button" key={s} className="secondary" onClick={() => { onStatus(chosen, s); setSelected(new Set()) }}>{sigaLabel[s]}</button>)}
+        <button type="button" className="link-button" onClick={() => setSelected(new Set())}>Annulla selezione</button>
+      </div>}
+      <div className="table-wrap">
+        <table className="siga-table">
+          <thead><tr>
+            <th className="siga-check"><input type="checkbox" aria-label="Seleziona tutti i movimenti visualizzati" checked={allChosen} onChange={() => setSelected(allChosen ? new Set() : new Set(visible.map(r => r.m.id)))}/></th>
+            <th>Data</th><th>Descrizione</th><th className="siga-amount">Importo</th><th>Chiesa</th><th>Voce contabile</th><th>Stato SIGA</th>
+          </tr></thead>
+          <tbody>{visible.map(({ m, churches }) => <tr key={m.id} className={cn(selected.has(m.id) && 'selected')}>
+            <td className="siga-check"><input type="checkbox" aria-label={`Seleziona ${m.date} ${m.description}`} checked={selected.has(m.id)} onChange={() => toggle(m.id)}/></td>
+            <td className="date-cell">{m.date}</td>
+            <td><div className="description-text siga-description" title={[m.description, m.detail].filter(Boolean).join('\n')}><strong>{m.description}</strong><span>{m.detail}</span></div></td>
+            <td className={cn('amount', m.direction === 'in' ? 'positive' : 'negative')}>{m.direction === 'in' ? '+' : '−'} {euro.format(m.amount)}</td>
+            <td className="siga-text" title={churches.join('\n')}>{churches.length > 1 ? `${churches.length} chiese` : churches[0] || <span className="siga-missing">Da assegnare</span>}</td>
+            <td className="siga-text">{categoryLabel(data, m.categoryId) || <span className="siga-missing">Da assegnare</span>}</td>
+            <td><div className="kind-toggle siga-toggle" role="group" aria-label="Stato SIGA">
+              {SIGA_STATUSES.map(s => <button type="button" key={s} aria-pressed={sigaStatusOf(m) === s} className={cn(s, sigaStatusOf(m) === s && 'active')} onClick={() => onStatus([m.id], s)}>{sigaLabel[s]}</button>)}
+            </div></td>
+          </tr>)}</tbody>
+        </table>
+        {!visible.length && <div className="empty-state"><Icon name="search" size={28}/><strong>Nessun movimento trovato</strong><span>Prova a cambiare il periodo o i filtri.</span></div>}
+      </div>
+      <div className="table-footer"><span>{visible.length} movimenti visualizzati</span><span>Le modifiche vengono salvate automaticamente</span></div>
+    </section>
+  </>
+}
+
+function AccessPage({ people, email, userName, connected, onChange, onConnect }: {
+  people: Person[]; email: string; userName: string; connected: boolean
+  onChange: (people: Person[], message: string) => void; onConnect: () => void
+}) {
+  const [newEmail, setNewEmail] = useState('')
+  const [newName, setNewName] = useState('')
+  const me = personId(email)
+  const id = personId(newEmail)
+  const duplicate = people.some(p => p.id === id)
+  const update = (person: Person) => onChange(people.map(p => p.id === person.id ? person : p), 'Accessi aggiornati')
+  const heading = <section className="page-heading registry-heading">
+    <div><p className="eyebrow">CONFIGURAZIONE</p><h1>Accessi</h1><p>Scegli quali schermate vede ogni persona.</p></div>
+  </section>
+  if (!accessEnabled(people)) return <>{heading}
+    <section className="registry-card"><div className="empty-state access-start"><Icon name="people" size={28}/>
+      <strong>Il controllo degli accessi non è attivo</strong>
+      <span>Ora tutti vedono tutte le schermate. Se lo attivi diventi amministratore, e gli altri non vedono nulla finché non li aggiungi.</span>
+      {connected && email ? <button className="primary" onClick={() => {
+        if (window.confirm(`Attivare il controllo degli accessi? ${email} sarà amministratore; le altre persone non vedranno nessuna schermata finché non le aggiungi.`)) {
+          onChange([...people.filter(p => p.id !== me), { id: me, name: userName, admin: true, pages: [] }], 'Controllo degli accessi attivato')
+        }
+      }}>Attiva come {email}</button> : <button className="primary" onClick={onConnect}>Collega Google Drive</button>}
+    </div></section></>
+  return <>{heading}
+    <section className="table-card">
+      <form className="toolbar access-form" onSubmit={e => {
+        e.preventDefault()
+        if (!id || duplicate) return
+        onChange([...people, { id, name: newName.trim(), admin: false, pages: [] }], 'Persona aggiunta: ora scegli le sue schermate')
+        setNewEmail(''); setNewName('')
+      }}>
+        <input type="email" required aria-label="E-mail Google" placeholder="E-mail Google" value={newEmail} onChange={e => setNewEmail(e.target.value)}/>
+        <input aria-label="Nome" placeholder="Nome (facoltativo)" value={newName} onChange={e => setNewName(e.target.value)}/>
+        <button className="primary" disabled={!id || duplicate}><Icon name="plus" size={16}/> Aggiungi persona</button>
+        {duplicate && <span className="field-hint error">Questa persona è già nell'elenco.</span>}
+      </form>
+      <div className="table-wrap">
+        <table className="access-table">
+          <thead><tr><th>Persona</th><th>Amministratore</th>{PAGES.map(p => <th key={p.id}>{p.label}</th>)}<th/></tr></thead>
+          <tbody>{people.map(p => {
+            const self = p.id === me // you cannot lock yourself out, so there is always an administrator
+            return <tr key={p.id}>
+              <td><strong>{p.name || p.id}{self && ' (tu)'}</strong>{p.name && <span>{p.id}</span>}</td>
+              <td><input type="checkbox" aria-label={`${p.id}: amministratore`} checked={p.admin} disabled={self} onChange={e => update({ ...p, admin: e.target.checked })}/></td>
+              {PAGES.map(page => <td key={page.id}><input type="checkbox" aria-label={`${p.id}: ${page.label}`} disabled={p.admin} checked={p.admin || p.pages.includes(page.id)}
+                onChange={e => update({ ...p, pages: e.target.checked ? [...p.pages, page.id] : p.pages.filter(x => x !== page.id) })}/></td>)}
+              <td className="row-actions">{!self && <button type="button" className="danger" aria-label={`Togli ${p.id}`} onClick={() => {
+                if (window.confirm(`Togliere ${p.name || p.id}? Non vedrà più nessuna schermata.`)) onChange(people.filter(x => x.id !== p.id), 'Persona tolta')
+              }}><Icon name="trash" size={16}/></button>}</td>
+            </tr>
+          })}</tbody>
+        </table>
+      </div>
+      <p className="access-note">Gli amministratori vedono tutto e gestiscono questa schermata. Le schermate sono solo nascoste: chi ha il file condiviso su Drive può comunque aprirlo.</p>
+    </section>
+  </>
 }
 
 function AttachButton({ count, onClick }: { count: number; onClick: () => void }) {
