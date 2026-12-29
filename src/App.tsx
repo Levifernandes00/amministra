@@ -496,14 +496,14 @@ const PAGES = [
 ] as const
 const ACCESS_PAGE = { id: 'access', label: 'Accessi', icon: 'people' } as const
 type PageId = (typeof PAGES)[number]['id'] | 'access'
-/** Side menu sections. */
-const NAV_SECTIONS: Array<{ title: string; pages: PageId[] }> = [
-  { title: 'Movimenti', pages: ['movements', 'siga'] },
-  { title: 'Analisi', pages: ['balances', 'report'] },
-  { title: 'Anagrafiche', pages: ['churches', 'sectors', 'categories', 'suppliers', 'utilities'] },
-  { title: 'Controllo', pages: ['history', 'access'] },
+/** Side menu sections: one is open at a time, so the menu stays short and readable on low screens. */
+const NAV_SECTIONS: Array<{ title: string; icon: string; pages: PageId[] }> = [
+  { title: 'Operazioni', icon: 'arrows', pages: ['movements', 'siga'] },
+  { title: 'Analisi', icon: 'chart', pages: ['balances', 'report'] },
+  { title: 'Anagrafiche', icon: 'church', pages: ['churches', 'sectors', 'categories', 'suppliers', 'utilities'] },
+  { title: 'Controllo', icon: 'clock', pages: ['history', 'access'] },
 ]
-const CLOSED_SECTIONS_KEY = 'amministra-closed-sections'
+const sectionOf = (page?: PageId) => NAV_SECTIONS.find(s => page && s.pages.includes(page))?.title || ''
 
 function App() {
   const [data, setData, applyRemote, dirtyRef] = useStoredData()
@@ -843,18 +843,13 @@ function App() {
     notify('Elemento eliminato')
   }
 
-  const [closedSections, setClosedSections] = useState<string[]>(() => {
-    try { return JSON.parse(localStorage.getItem(CLOSED_SECTIONS_KEY) || '[]') } catch { return [] }
-  })
-  const toggleSection = (title: string) => {
-    const next = closedSections.includes(title) ? closedSections.filter(t => t !== title) : [...closedSections, title]
-    setClosedSections(next)
-    try { localStorage.setItem(CLOSED_SECTIONS_KEY, JSON.stringify(next)) } catch { /* only a preference */ }
-  }
   const access = accessFor(data.people, drive.email)
   const nav = [...PAGES, ACCESS_PAGE].filter(item => access.can(item.id))
   // A screen that is not allowed is never shown: fall back to the first allowed one.
   const page = nav.some(item => item.id === chosenPage) ? chosenPage : nav[0]?.id
+  const [openSection, setOpenSection] = useState(() => sectionOf(page))
+  // Going to a screen opens its section.
+  useEffect(() => { setOpenSection(sectionOf(page)) }, [page])
 
   return <div className="app-shell">
     <aside className="sidebar">
@@ -862,10 +857,12 @@ function App() {
       <nav>
         {NAV_SECTIONS.map(section => {
           const items = section.pages.flatMap(id => nav.filter(item => item.id === id))
-          const closed = closedSections.includes(section.title)
-          // A closed section still shows the screen you are on.
-          return items.length > 0 && <div key={section.title} className={cn('nav-section', closed && 'closed')}>
-            <button type="button" className="nav-title" aria-expanded={!closed} onClick={() => toggleSection(section.title)}>{section.title}<Icon name="chevron" size={12}/></button>
+          const open = openSection === section.title
+          const current = items.some(item => item.id === page)
+          return items.length > 0 && <div key={section.title} className={cn('nav-section', open && 'open')}>
+            <button type="button" className={cn('nav-title', current && 'current')} aria-expanded={open} onClick={() => setOpenSection(open ? '' : section.title)}>
+              <Icon name={section.icon}/><span>{section.title}</span><i><Icon name="chevron" size={14}/></i>
+            </button>
             {items.map(item => <button key={item.id} title={item.label} onClick={() => setPage(item.id)}
               className={cn('nav-item', page === item.id && 'active')}>
               <Icon name={item.icon}/><span>{item.label}</span>
