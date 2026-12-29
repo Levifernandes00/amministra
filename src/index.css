@@ -575,8 +575,11 @@ th.siga-amount { text-align: right; }
 @media (max-width: 1180px) and (max-height: 700px) { .nav-item { height: 34px; margin: 1px 0; } }
 @media (max-height: 600px) { .sidebar-bottom p { display: none; } }
 
-/* Rows coloured by voce: green = entrate, red = uscite, violet = giroconti */
-.voce-in { --row: #e9f6ec; --row-strong: #dbefe0; --bar: #4f9c69; }
+/* Rows coloured by voce: yellow = depositi, green = POS, blue = bonifici, light blue = other entrate, red = uscite, violet = giroconti */
+.voce-deposit { --row: #fdf6d6; --row-strong: #faedb5; --bar: #e0b02e; }
+.voce-pos { --row: #e5f5e9; --row-strong: #d3ecd9; --bar: #4f9c69; }
+.voce-transfer { --row: #dfebfd; --row-strong: #cbddfa; --bar: #2f6fd0; }
+.voce-in { --row: #e0f6fa; --row-strong: #c9edf4; --bar: #22a6c2; }
 .voce-out { --row: #fcedeb; --row-strong: #f8dfdb; --bar: #d06e62; }
 .voce-both { --row: #f2ecfb; --row-strong: #e6dcf6; --bar: #8a63c7; }
 tbody tr.voce-row > td { background: var(--row); border-bottom-color: #fff; }

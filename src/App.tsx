@@ -2157,12 +2157,17 @@ function categoryLabel(data: Pick<DataState, 'categories' | 'groups'>, id: strin
   return group ? `${group.name} · ${category.name}` : category.name
 }
 
-/** Row colour from the voce: green income, red expenses, violet transfers (groups valid both ways). No voce = no colour. */
+/**
+ * Row colour from the voce. Income by name: deposits yellow, POS green, bank transfers blue, the rest light blue.
+ * Expenses red, giroconti (groups valid both ways) violet. No voce = no colour.
+ */
 function voceTone(data: Pick<DataState, 'categories' | 'groups'>, m: Movement) {
   const category = data.categories.find(c => c.id === m.categoryId)
   if (!category) return ''
   const kind = data.groups.find(g => g.id === category.groupId)?.kind || m.direction
-  return `voce-row voce-${kind}`
+  if (kind !== 'in') return `voce-row voce-${kind}`
+  const name = normalizeWords(category.name)
+  return `voce-row voce-${/^DEPOSIT/.test(name) ? 'deposit' : /^POS\b/.test(name) ? 'pos' : /^BONIFIC/.test(name) ? 'transfer' : 'in'}`
 }
 
 function SuppliersPage({ data, onAdd, onEdit, onDelete, onFeeCategory, onFeeChurch, onAttach }: {
