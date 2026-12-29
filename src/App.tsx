@@ -21,6 +21,7 @@ import {
 } from './suppliers'
 
 import { Person, accessEnabled, accessFor, personId } from './access'
+import { matchesSearch } from './search'
 import { SIGA_STATUSES, SigaStatus, sigaLabel, sigaStatusOf, sigaTotals } from './siga'
 
 type Entity = { id: string; name: string; sectorId?: string; groupId?: string; cards?: string[]; openingBalance?: number }
@@ -655,9 +656,8 @@ function App() {
     [period.valid, periodFrom, periodTo, statements, flows])
 
   const filtered = useMemo(() => periodMovements.filter(m => {
-    const text = `${m.description} ${m.detail}`.toLowerCase()
     const categorized = isMovementComplete(m, lookup, restrictCategories)
-    return text.includes(search.toLowerCase())
+    return matchesSearch(m, search)
       && (direction === 'all' || m.direction === direction)
       && (status === 'all' || (status === 'done' ? categorized : !categorized))
       && (voce === 'all' || m.categoryId === voce)
@@ -918,7 +918,7 @@ function App() {
 
         <section className="table-card">
           <div className="toolbar">
-            <div className="search"><Icon name="search" size={17}/><input value={search} onChange={e => setSearch(e.target.value)} placeholder="Cerca descrizione..."/></div>
+            <div className="search"><Icon name="search" size={17}/><input value={search} onChange={e => setSearch(e.target.value)} placeholder="Cerca descrizione o importo..."/></div>
             <div className="filters">
               <label className="category-rule" title="Disattiva per scegliere qualsiasi voce">
                 <input type="checkbox" checked={restrictCategories} onChange={e => {
@@ -1198,8 +1198,7 @@ function SigaPage({ movements, data, lookup, onStatus, attachmentCount, onAttach
     const ids = isSplit(m) ? [...new Set(posSplit(m, lookup.txById, data.churches).parts.map(p => p.churchId))] : [m.churchId]
     return { m, churchIds: ids, churches: ids.map(id => data.churches.find(c => c.id === id)?.name || '').filter(Boolean) }
   }), [movements, lookup, data.churches])
-  const q = search.trim().toLowerCase()
-  const visible = rows.filter(({ m, churchIds }) => (!q || `${m.description} ${m.detail}`.toLowerCase().includes(q))
+  const visible = rows.filter(({ m, churchIds }) => matchesSearch(m, search)
     && (status === 'all' || sigaStatusOf(m) === status)
     && (church === 'all' || churchIds.includes(church))
     && (voce === 'all' || m.categoryId === voce)
@@ -1228,7 +1227,7 @@ function SigaPage({ movements, data, lookup, onStatus, attachmentCount, onAttach
     </section>
     <section className="table-card">
       <div className="toolbar siga-toolbar">
-        <div className="search"><Icon name="search" size={17}/><input value={search} onChange={e => setSearch(e.target.value)} placeholder="Cerca descrizione..."/></div>
+        <div className="search"><Icon name="search" size={17}/><input value={search} onChange={e => setSearch(e.target.value)} placeholder="Cerca descrizione o importo..."/></div>
         <div className="filters">
           <select aria-label="Stato SIGA" value={status} onChange={e => setStatus(e.target.value as SigaStatus | 'all')}><option value="all">Tutti gli stati</option>{SIGA_STATUSES.map(s => <option key={s} value={s}>{sigaLabel[s]}</option>)}</select>
           <select aria-label="Chiesa" value={church} onChange={e => setChurch(e.target.value)}><option value="all">Tutte le chiese</option><option value="">Senza chiesa</option>{data.churches.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}</select>
