@@ -21,7 +21,12 @@
 }
 .brand { height: 52px; display: flex; align-items: center; gap: 11px; padding: 0 8px; font: 700 20px 'Manrope'; letter-spacing: -.45px; }
 .brand-mark { width: 31px; height: 31px; border-radius: 9px; display: grid; place-items: center; color: #153b32; background: #d7f175; }
-.nav-title { margin: 33px 12px 10px; color: #83a49a; font-size: 10px; font-weight: 700; letter-spacing: 1.3px; }
+.sidebar nav { margin-top: 20px; }
+.nav-title { width: 100%; height: 44px; display: flex; align-items: center; gap: 12px; padding: 0 12px; border-radius: 9px; color: #dce9e5; font-size: 15px; font-weight: 600; text-align: left; transition: background .15s; }
+.nav-title:hover { background: #1b493e; color: #fff; }
+.nav-title.current { color: #fff; }
+.nav-title i { margin-left: auto; color: #8fb0a6; transition: transform .15s; }
+.nav-title[aria-expanded="true"] i { transform: rotate(90deg); }
 .nav-item { width: 100%; height: 45px; display: flex; align-items: center; gap: 12px; margin: 3px 0; padding: 0 12px; border-radius: 9px; color: #b8d0c8; font-size: 14px; font-weight: 500; text-align: left; transition: .15s; }
 .nav-item:hover { background: #1b493e; color: #fff; }
 .nav-item.active { color: #fff; background: #28574b; box-shadow: inset 3px 0 #d7f175; }
@@ -379,7 +384,6 @@ tr.is-open td { border-bottom-color: transparent; background: #fbfcfb; }
 .sidebar { width: 200px; padding: 22px 14px 18px; }
 main { margin-left: 200px; }
 .brand { font-size: 18px; }
-.nav-title { margin: 26px 12px 8px; }
 .nav-item { height: 40px; gap: 10px; margin: 2px 0; font-size: 13px; }
 .topbar { height: 64px; padding: 0 28px; gap: 18px; }
 .page-heading { padding: 26px 28px 18px; }
@@ -516,3 +520,57 @@ h1 { font-size: 25px; }
   .pp-presets { width: auto; flex-direction: row; flex-wrap: wrap; border-right: 0; border-bottom: 1px solid #edf1ef; border-radius: 13px 13px 0 0; }
   .pp-presets p { width: 100%; }
 }
+
+/* Registrazione SIGA: fixed columns, so the status stays in view on small laptops instead of scrolling away */
+.siga-table { min-width: 800px; table-layout: fixed; }
+.siga-table th, .siga-table td { padding-inline: 10px; }
+.siga-col-check { width: 44px; }.siga-col-date { width: 88px; }.siga-col-amount { width: 116px; }
+.siga-col-church { width: 19%; }.siga-col-voce { width: 17%; }.siga-col-status { width: 142px; }
+.siga-select { width: 120px; font-size: 11px; font-weight: 700; }
+.siga-select option { color: #24352f; background: #fff; }
+.siga-select.todo { color: #fff; border-color: #b45650; background-color: #b45650; }
+.siga-select.pending { color: #3b2c08; border-color: #e0b04a; background-color: #f0c465; }
+.siga-select.done { color: #fff; border-color: #2c7850; background-color: #2c7850; }
+.siga-stats { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.stat-dot.amber { background: #d9a13b; }
+.siga-bulk { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px 18px; border-bottom: 1px solid #e9edeb; background: #f5faf7; color: #52615c; font-size: 12px; }
+.siga-bulk strong { color: #1f312a; }
+.siga-bulk .secondary { min-height: 32px; padding: 0 12px; font-size: 11px; }
+.siga-table tr.selected td { background: #f5faf7; }
+.siga-check input, .access-table input { width: 16px; height: 16px; accent-color: #1c5a49; cursor: pointer; }
+.access-table input:disabled { cursor: not-allowed; }
+th.siga-amount { text-align: right; }
+.siga-text { overflow-wrap: anywhere; color: #384b44; font-size: 11px; }
+.siga-missing { color: #a2592a; }
+
+/* Accessi */
+.no-access { margin-top: 35px; }
+.no-access .primary, .access-start .primary { margin-top: 16px; }
+.access-start { padding: 24px; text-align: center; }
+.access-form { justify-content: flex-start; flex-wrap: wrap; }
+.access-form input { width: 230px; height: 38px; padding: 0 12px; border: 1px solid #dce3df; border-radius: 8px; color: #24352f; font-size: 12px; }
+.access-table th:not(:first-child), .access-table td:not(:first-child) { text-align: center; }
+.access-table th:not(:first-child) { padding: 8px; }
+.access-table td strong, .access-table td span { display: block; }
+.access-table td strong { color: #22342d; font-size: 12px; }
+.access-table td span { margin-top: 3px; color: #6f7d78; font-size: 11px; }
+.access-table td.row-actions { display: table-cell; }
+.access-note { padding: 12px 18px; color: #6f7d78; font-size: 11px; }
+@media (max-width: 700px) { .siga-stats { grid-template-columns: 1fr; } .siga-toolbar { flex-direction: column; align-items: stretch; } .siga-toolbar .filters { flex-wrap: wrap; } }
+
+/* Side menu: wide = sections, with the open one's screens indented below; narrow (icons only) = every screen, no sections. */
+.sidebar nav { flex: 1; min-height: 0; overflow-y: auto; scrollbar-width: none; }
+.sidebar .brand, .sidebar-bottom { flex: 0 0 auto; }
+@media (min-width: 1181px) {
+  .nav-section:not(.open) .nav-item { display: none; }
+  .nav-section.open { padding-bottom: 6px; }
+  .nav-item { height: 38px; margin: 1px 0; padding-left: 42px; white-space: nowrap; }
+  .nav-item > svg { display: none; }
+}
+@media (max-width: 1180px) { .nav-section + .nav-section { margin-top: 5px; padding-top: 5px; border-top: 1px solid #2a5148; } }
+@media (max-height: 700px) {
+  .sidebar { padding-top: 12px; padding-bottom: 10px; }.sidebar nav { margin-top: 8px; }.sidebar-bottom { padding-top: 10px; }
+  .nav-title { height: 40px; }.nav-item { height: 35px; }
+}
+@media (max-width: 1180px) and (max-height: 700px) { .nav-item { height: 34px; margin: 1px 0; } }
+@media (max-height: 600px) { .sidebar-bottom p { display: none; } }

@@ -2,11 +2,14 @@
 // plus the change history ("who changed what") written into the shared file.
 // Merging is per element (by id) and per field: changes made by different people to different fields all survive.
 
+import { accessEnabled, Person } from './access'
+import { SigaStatus, sigaLabel, sigaStatusOf } from './siga'
+
 type Item = { id: string } & Record<string, unknown>
 type Doc = Record<string, unknown>
 
 /** Lists merged element by element. Everything else in the data is a single setting merged as a whole. */
-export const COLLECTIONS = ['churches', 'sectors', 'categories', 'groups', 'movements', 'imports', 'posTransactions', 'suppliers', 'utilities', 'attachments'] as const
+export const COLLECTIONS = ['churches', 'sectors', 'categories', 'groups', 'movements', 'imports', 'posTransactions', 'suppliers', 'utilities', 'attachments', 'people'] as const
 
 const same = (a: unknown, b: unknown) => a === b || JSON.stringify(a) === JSON.stringify(b)
 
@@ -85,7 +88,7 @@ export type HistoryEntry = {
 type Named = { id: string; name: string }
 type HistoryMovement = Item & {
   date: string; amount: number; direction: string; description: string; detail: string
-  churchId: string; categoryId: string; importId: string
+  churchId: string; categoryId: string; importId: string; sigaStatus?: SigaStatus
 }
 /** What history needs to turn ids into names. */
 export type HistoryDoc = Doc & {
@@ -94,6 +97,7 @@ export type HistoryDoc = Doc & {
   suppliers: Named[]
   utilities?: Array<Named & { code?: string }>
   attachments?: Array<Item & { originalName?: string; name: string; target: string; targetId: string }>
+  people?: Person[]
 }
 
 /** Up to this many single-movement changes in one save are listed one by one; more become one summary line. */
@@ -134,6 +138,7 @@ export function describeChanges(before: HistoryDoc, after: HistoryDoc, user: str
     if (old.categoryId !== m.categoryId) parts.push(m.categoryId ? `voce → ${voce(m.categoryId)}` : 'voce tolta')
     const pos = (x: HistoryMovement) => JSON.stringify([x.posTxIds, x.posAdjustments, x.posChurchOverrides])
     if (pos(old) !== pos(m)) parts.push('ripartizione POS modificata')
+    if (sigaStatusOf(old) !== sigaStatusOf(m)) parts.push(`SIGA → ${sigaLabel[sigaStatusOf(m)]}`)
     if (!parts.length) parts.push('modificato')
     changed.push({ m, parts })
   }
@@ -141,7 +146,10 @@ export function describeChanges(before: HistoryDoc, after: HistoryDoc, user: str
     const churchCount = changed.filter(c => c.parts.some(p => p.startsWith('chiesa'))).length
     const voceCount = changed.filter(c => c.parts.some(p => p.startsWith('voce'))).length
     const posCount = changed.filter(c => c.parts.some(p => p.startsWith('ripartizione'))).length
-    const what = [churchCount && `${churchCount} chiese`, voceCount && `${voceCount} voci`, posCount && `${posCount} ripartizioni POS`].filter(Boolean).join(', ')
+    const siga = new Map<string, number>()
+    for (const { parts } of changed) for (const p of parts) if (p.startsWith('SIGA')) siga.set(p, (siga.get(p) || 0) + 1)
+    const sigaText = [...siga].map(([p, n]) => `${p}: ${n}`).join(', ')
+    const what = [churchCount && `${churchCount} chiese`, voceCount && `${voceCount} voci`, posCount && `${posCount} ripartizioni POS`, sigaText].filter(Boolean).join(', ')
     lines.push({ text: `Aggiornati ${changed.length} movimenti (${what || 'vari campi'})`, movementIds: changed.map(c => c.m.id) })
   } else {
     for (const { m, parts } of changed) lines.push({ text: `Movimento ${label(m)}: ${parts.join(', ')}`, movementIds: [m.id] })
@@ -190,6 +198,20 @@ export function describeChanges(before: HistoryDoc, after: HistoryDoc, user: str
     }
     for (const x of b) if (!am.has(x.id)) lines.push({ text: `${noun} “${x.name}” eliminato` })
   }
+
+  // Who can see which screens.
+  const personName = (p: Person) => p.name ? `${p.name} (${p.id})` : p.id
+  const wasOn = accessEnabled(before.people)
+  const isOn = accessEnabled(after.people)
+  if (wasOn !== isOn) lines.push({ text: isOn ? 'Controllo degli accessi attivato' : 'Controllo degli accessi disattivato' })
+  const peopleBefore = new Map((before.people || []).map(p => [p.id, p]))
+  const peopleAfter = new Set((after.people || []).map(p => p.id))
+  for (const p of after.people || []) {
+    const old = peopleBefore.get(p.id)
+    if (!old) lines.push({ text: `Accessi: aggiunta la persona ${personName(p)}` })
+    else if (!same(old, p)) lines.push({ text: `Accessi di ${personName(p)} modificati` })
+  }
+  for (const p of before.people || []) if (!peopleAfter.has(p.id)) lines.push({ text: `Accessi: tolta la persona ${personName(p)}` })
 
   // Settings.
   const settingNames: Record<string, string> = {

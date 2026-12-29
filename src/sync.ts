@@ -8,6 +8,7 @@ export type DriveMeta = { version: string; modifiedTime?: string; lastModifyingU
 /** What the engine needs from Drive. The real one is in drive.ts; tests use an in-memory one. */
 export interface DriveApi {
   user(): Promise<string>
+  email(): Promise<string>
   createFile(content: string): Promise<{ fileId: string; meta: DriveMeta }>
   getMeta(fileId: string): Promise<DriveMeta>
   download(fileId: string): Promise<string>
